@@ -1,0 +1,65 @@
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -2007,3 +2007,10 @@
+ # <asm/syscall_wrapper.h>.
+ config ARCH_HAS_SYSCALL_WRAPPER
+ 	def_bool n
++
++config CLARION_DIAG_BANDS
++	bool "Clarion diagnostic bands and initcall display"
++	default y
++	help
++	  Draw diagnostic progress color bands and current initcall text
++	  directly to the framebuffer during early boot.
+--- a/init/main.c
++++ b/init/main.c
+@@ -106,6 +106,7 @@
+ #include <asm/setup.h>
+ #include <asm/sections.h>
+ #include <asm/cacheflush.h>
++#include <linux/diag-bands.h>
+ 
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/initcall.h>
+@@ -909,6 +910,7 @@
+ 	sort_main_extable();
+ 	trap_init();
+ 	mm_core_init();
++	clarion_diag_band(4, 0xF81F);
+ 	poking_init();
+ 	ftrace_init();
+ 
+@@ -961,6 +963,7 @@
+ 	softirq_init();
+ 	timekeeping_init();
+ 	time_init();
++	clarion_diag_band(5, 0x07FF);
+ 
+ 	/* This must be after timekeeping is initialized */
+ 	random_init();
+@@ -1048,6 +1051,7 @@
+ 	kcsan_init();
+ 
+ 	/* Do the rest non-__init'ed, we're now alive */
++	clarion_diag_band(6, 0xFD20);
+ 	arch_call_rest_init();
+ 
+ 	/*
+@@ -1212,6 +1216,7 @@
+ 		return -EPERM;
+ 
+ 	do_trace_initcall_start(fn);
++	clarion_diag_initcall(fn);
+ 	ret = fn();
+ 	do_trace_initcall_finish(fn, ret);
+ 
+@@ -1527,7 +1532,9 @@
+ 	padata_init();
+ 	page_alloc_init_late();
+ 
++	clarion_diag_band(7, 0x8010);
+ 	do_basic_setup();
++	clarion_diag_band(8, 0x8410);
+ 
+ 	kunit_run_all_tests();
+ 

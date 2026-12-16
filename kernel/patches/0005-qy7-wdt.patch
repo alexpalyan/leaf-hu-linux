@@ -1,0 +1,125 @@
+--- a/arch/sh/include/cpu-sh4/cpu/watchdog.h
++++ b/arch/sh/include/cpu-sh4/cpu/watchdog.h
+@@ -9,6 +9,6 @@
+ #define __ASM_CPU_SH4_WATCHDOG_H
+ 
+-#if defined(CONFIG_CPU_SUBTYPE_SH7785) || defined(CONFIG_CPU_SUBTYPE_SH7780)
++#if defined(CONFIG_CPU_SUBTYPE_SH77722) || defined(CONFIG_CPU_SUBTYPE_SH7785) || defined(CONFIG_CPU_SUBTYPE_SH7780)
+ /* Prefix definition */
+ #define WTBST_HIGH	0x55
+ /* Register definitions */
+--- a/arch/sh/kernel/time.c
++++ b/arch/sh/kernel/time.c
+@@ -20,5 +20,9 @@
+ #include <asm/rtc.h>
+ #include <asm/platform_early.h>
+ 
++#ifdef CONFIG_SH_CLARION_QY7
++void __init clarion_qy7_wdt_time_init(void);
++#endif
++
+ static void __init sh_late_time_init(void)
+ {
+@@ -40,6 +44,10 @@ void __init time_init(void)
+ 	timer_probe();
+ 
+ 	clk_init();
++
++#ifdef CONFIG_SH_CLARION_QY7
++	clarion_qy7_wdt_time_init();
++#endif
+ 
+ 	late_time_init = sh_late_time_init;
+ }
+--- a/arch/sh/boards/board-clarion-qy7.c
++++ b/arch/sh/boards/board-clarion-qy7.c
+@@ -4,3 +4,7 @@
+ #include <linux/init.h>
+ #include <linux/kernel.h>
++#include <linux/jiffies.h>
++#include <linux/notifier.h>
++#include <linux/panic_notifier.h>
++#include <linux/timer.h>
+ #include <linux/platform_device.h>
+@@ -181,6 +185,61 @@ static int __init qy7_power_off_init(void)
+ arch_initcall(qy7_power_off_init);
+ 
++#define QY7_WDT_WDTST	0xffcc0000
++#define QY7_WDT_WTCSR	0xffcc0004
++#define QY7_WDT_WTBST	0xffcc0008
++#define QY7_WDT_WDTST_FEED	0x5a000191
++#define QY7_WDT_WTBST_FEED	0x55000000
++
++static struct timer_list qy7_wdt_timer;
++
++static int qy7_wdt_panic_notify(struct notifier_block *nb,
++				unsigned long event, void *data)
++{
++	del_timer(&qy7_wdt_timer);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block qy7_wdt_panic_notifier = {
++	.notifier_call = qy7_wdt_panic_notify,
++};
++
++static void qy7_wdt_feed(void)
++{
++	__raw_writel(QY7_WDT_WDTST_FEED, (void __iomem *)QY7_WDT_WDTST);
++	__raw_writel(QY7_WDT_WTBST_FEED, (void __iomem *)QY7_WDT_WTBST);
++}
++
++static void qy7_wdt_timer_fn(struct timer_list *timer)
++{
++	qy7_wdt_feed();
++	mod_timer(timer, jiffies + HZ);
++}
++
++void __init clarion_qy7_wdt_time_init(void)
++{
++	qy7_wdt_feed();
++	timer_setup(&qy7_wdt_timer, qy7_wdt_timer_fn, 0);
++	mod_timer(&qy7_wdt_timer, jiffies + HZ);
++	atomic_notifier_chain_register(&panic_notifier_list,
++				       &qy7_wdt_panic_notifier);
++}
++
++void clarion_qy7_wdt_early_feed(void)
++{
++	qy7_wdt_feed();
++}
++
++void clarion_qy7_wdt_restart(void)
++{
++	__raw_writel(0xa50000e0, (void __iomem *)QY7_WDT_WTCSR);
++	qy7_wdt_feed();
++	for (;;)
++		barrier();
++}
++
+ static void __init qy7_setup(char **cmdline_p)
+ {
+ 	pr_info("Clarion QY7 (SH-4A) board setup\n");
++	pr_info("shell: UART SCIF6, 38400 8N1\n");
++	clarion_qy7_wdt_early_feed();
+ }
+--- a/arch/sh/kernel/reboot.c
++++ b/arch/sh/kernel/reboot.c
+@@ -28,5 +28,12 @@ static void native_machine_restart(char * __unused)
+ {
+ 	local_irq_disable();
+ 
++#ifdef CONFIG_SH_CLARION_QY7
++	extern void clarion_qy7_wdt_restart(void);
++	clarion_qy7_wdt_restart();
++	while (1)
++		cpu_sleep();
++#else
++
+ 	/* Destroy all of the TLBs in preparation for reset by MMU */
+ 	__flush_tlb_global();
+@@ -43,3 +50,4 @@ static void native_machine_restart(char * __unused)
+ 	while (1)
+ 		cpu_sleep();
++#endif
+ }

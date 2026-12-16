@@ -1,0 +1,60 @@
+--- a/arch/arm/boot/compressed/misc.c
++++ b/arch/arm/boot/compressed/misc.c
+@@ -111,9 +111,11 @@
+ #ifndef arch_error
+ #define arch_error(x)
+ #endif
++#include "diag-bands.h"
+ 
+ void error(char *x)
+ {
++	clarion_decomp_band(2, 0xF800);
+ 	arch_error(x);
+ 
+ 	putstr("\n\n");
+@@ -145,13 +147,16 @@
+ #endif
+ 	arch_decomp_setup();
+ 
++	clarion_decomp_band(0, 0xFFE0);
+ 	putstr("Uncompressing Linux...");
+ 	ret = do_decompress(input_data, input_data_end - input_data,
+ 			    output_data, error);
+ 	if (ret)
+ 		error("decompressor returned an error");
+-	else
++	else {
++		clarion_decomp_band(1, 0x07E0);
+ 		putstr(" done, booting the kernel.\n");
++	}
+ }
+ 
+ void fortify_panic(const char *name)
+--- a/arch/arm/kernel/Makefile
++++ b/arch/arm/kernel/Makefile
+@@ -88,6 +88,7 @@
+ obj-y			+= head$(MMUEXT).o
+ obj-$(CONFIG_DEBUG_LL)	+= debug.o
+ obj-$(CONFIG_EARLY_PRINTK)	+= early_printk.o
++obj-$(CONFIG_CLARION_DIAG_BANDS) += diag-bands.o
+ obj-$(CONFIG_ARM_PATCH_PHYS_VIRT)	+= phys2virt.o
+ 
+ # This is executed very early using a temporary stack when no memory allocator
+--- a/arch/arm/kernel/setup.c
++++ b/arch/arm/kernel/setup.c
+@@ -58,6 +58,7 @@
+ #include <asm/traps.h>
+ #include <asm/unwind.h>
+ #include <asm/memblock.h>
++#include <linux/diag-bands.h>
+ #include <asm/virt.h>
+ #include <asm/kasan.h>
+ 
+@@ -1140,6 +1141,7 @@
+ 
+ 	early_fixmap_init();
+ 	early_ioremap_init();
++	clarion_diag_band_early(3, 0x001F);
+ 
+ 	parse_early_param();
+ 

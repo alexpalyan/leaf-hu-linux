@@ -1,0 +1,156 @@
+# Linux SD card for Clarion QY7 and QY8 head units
+
+One card image boots Linux 6.6 to a BusyBox shell on the screen of both
+QY7 (SH-4A) and QY8652NB (ARM Cortex-A9) units. It is loaded from the
+update slot, so the unit must be in update mode (BMF = 0x5A).
+
+Everything runs from RAM. Nothing is written to NOR or NAND. The only writes
+go to the card itself: diagnostic marker sectors `0x800..0x805` (QY8) and
+`0x810..0x817` (QY7).
+
+Status:
+- **QY8652NB:** booted to the shell on a real car.
+- **QY7:** booted with display output and a BusyBox shell on a real `QY7201NE` unit (cold boot, 2026-12-16) and also tested in the emulator (`QY7221NL` and `QY7201NE` firmware) using [`leaf-hu-emulator`](https://github.com/alexpalyan/leaf-hu-emulator).
+
+## Build
+
+Requirements: Docker, bash, Python 3.
+
+```bash
+./build.sh
+```
+
+Output: `out/linux-card.img` (override with `OUT_DIR=/some/dir ./build.sh`).
+The script prints the SHA-256 of the image at the end. The QY7 loader leaves
+DU ESCR02 unchanged by default. Set `QY7_ESCR02_FIX=1` when building to write
+zero to ESCR02 during display initialization.
+
+## Write to a card
+
+```bash
+diskutil list                         # find the card, e.g. /dev/disk4
+diskutil unmountDisk /dev/diskN
+sudo dd if=linux-card.img of=/dev/rdiskN bs=4m
+diskutil eject /dev/diskN
+```
+
+On Linux: `sudo dd if=linux-card.img of=/dev/sdX bs=4M conv=fsync`.
+
+The card has a FAT32 volume `HULINUX` (256 MiB) after the boot slots; macOS
+mounts it normally. The loaders do not read it — it is there for files.
+
+| LBA | Content |
+|---|---|
+| `0x0` | MBR (one FAT32 partition) |
+| `0x800..0x805` | QY8 markers |
+| `0x810..0x817` | QY7 markers |
+| `0x1F000`, mirror `0x24000` | QY7 slot |
+| `0xA3000` | QY8 slot |
+| `0xA5800..` | FAT32 `HULINUX` |
+
+In the emulator the firmware loaders read only their slot (QY8 also reads
+LBA 1); they never touch the MBR or the FAT volume.
+
+## What you should see
+
+Boot progress is drawn on the screen; the last visible stage tells where it
+stopped. Interactive QY7 shell input uses the SCIF6 UART described below.
+
+**1. Loader** (right after power-on, a few seconds):
+- QY7: white screen with a dark blue box and the text `QY7-boot`.
+- QY8: white screen with black text `hu-boot` and a cyan frame.
+
+**2. Colour bands**, 40 pixel rows each, drawn from the top over the loader
+screen. Each band is one stage passed; the last band shows how far the kernel
+got:
+
+| Rows QY8 | Rows QY7 | Colour | Meaning |
+|---|---|---|---|
+| — | 0–39 | blue | loader reached the pre-kernel handoff |
+| 0–39 | 40–79 | yellow | kernel decompression started |
+| 40–79 | 80–119 | green | decompression OK |
+| 80–119 | 80–119 (instead of green) | red | decompression failed |
+| 120–159 | 120–159 | blue | `setup_arch` |
+| 160–199 | 160–199 | magenta | memory init done |
+| 200–239 | 200–239 | cyan | timers init done |
+| 240–279 | 240–279 | orange | before `rest_init` |
+| 280–319 | 280–319 | purple | before driver initcalls |
+| 320–359 | 320–359 | grey | initcalls done |
+| — | 384–391 | cyan | `cpu_init`, immediately before cache setup |
+| — | 392–399 | orange | `cpu_init`, immediately before EXPMASK setup |
+| — | 400–419 | red | first early-kernel entry marker |
+| — | 420–439 | yellow | immediately before `cpu_init` |
+| — | 440–459 | green | `cpu_init` returned |
+| — | 460–479 | magenta | immediately before `start_kernel` |
+
+While drivers initialise, rows 368–383 show the number and name of the
+current initcall. If the unit hangs there, that name is the culprit — please
+send a photo.
+
+**3. Kernel log** scrolls on the screen for a few seconds.
+
+**4. Shell.** The screen is cleared and shows:
+
+```text
+   Clarion QY7 / Nissan Leaf
+   Linux kernel v6.6 LTS (Bare Metal)
+   CPU: SH-4A
+   Display: 800x480 RGB565 via SimpleFB @ 0x0E700000
+   Console: ttySC0 (SCIF6 shell input/output, 38400 8N1)
+
+[INIT] CPU-ID: PVR=… CVR=… PRR=…      (QY7 only)
+[INIT] DIPSW=…
+...
+/ #
+```
+
+### QY7 shell console
+
+The QY7 shell uses SCIF6 exclusively for stdin, stdout, and stderr through
+`/dev/ttySC0` at 38400 baud, 8N1, the same speed the IPL uses, so one terminal
+setting covers the whole boot. The display shows kernel boot messages, then
+the banner and `[INIT]` lines above, which also go to SCIF6; the BusyBox prompt
+and command output are on SCIF6 only.
+
+On QY7, the shell banner prints `CPU-ID` (`PVR`/`CVR`/`PRR`) and `DIPSW` on
+both the display and SCIF6.
+
+If the screen stays black (no loader screen), the slot was not loaded. If it
+stops on the loader screen with no bands, the kernel never started. In both
+cases read the markers.
+
+## Reading the markers
+
+After a failed boot put the card back into the computer (ignore any
+"format disk?" prompt) and run:
+
+```bash
+sudo python3 tools/read_marker_qy7.py /dev/rdiskN   # QY7
+sudo python3 tools/read_marker_qy8.py /dev/rdiskN   # QY8
+```
+
+`0x810`/`0x800`: loader stage (1 = started, 2 = jumped to the kernel).
+`0x811`/`0x805`: CPU state on entry, including PVR/CVR/PRR and CCR before and
+after the loader's I-cache invalidation. `0x812`/`0x804`: display panel
+exchange. QY7 `0x813`: DU registers, active HPB-DMAC channels and status,
+INTEVT, and INT2 mask/pending state captured before loader initialization.
+QY7 `0x814`: WDT and TMU0 counter samples taken 100 ms apart, the WDT control
+value, and the TMU0 clock used to estimate the counter rate and WDT overflow
+period. QY7 `0x815..0x817`: pre-init snapshot of QY7 DU, CPG, ROSE, PFC, and
+GPIO registers:
+
+```bash
+python3 tools/read_marker_qy7.py /dev/rdiskN
+```
+
+If Linux stops responding, replace its card with the stock card and wait for
+the WDT reset; the IPL can then boot the stock system. Do not remove power
+while the unit is still writing to the card.
+
+At the BusyBox shell, use `poweroff -f` to request QY7 power-off through the
+kernel's QY7 hold-power handler. Plain `poweroff` asks PID 1 to shut down and
+is not handled by this minimal init.
+
+## License
+
+This project is licensed under the GNU General Public License v2.0 (`GPL-2.0-only`) — see [`LICENSE`](LICENSE).

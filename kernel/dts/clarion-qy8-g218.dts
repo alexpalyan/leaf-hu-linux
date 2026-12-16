@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Device Tree Source for Clarion QY8 G218 board (Nissan Leaf ZE1 Head Unit)
+ */
+
+/dts-v1/;
+
+#include "clarion-qy8.dtsi"
+
+/ {
+	model = "Clarion QY8 (G218)";
+	compatible = "clarion,qy8-g218", "clarion,qy8", "renesas,r8a7778";
+};

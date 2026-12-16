@@ -1,0 +1,46 @@
+# Common Linux kernel v6.6 LTS configuration fragment for Clarion HU (QY7 & QY8)
+# Applied on top of 'make allnoconfig'
+
+# Console & Terminal
+CONFIG_VT=y
+CONFIG_VT_CONSOLE=y
+CONFIG_SERIAL_SH_SCI=y
+CONFIG_SERIAL_SH_SCI_CONSOLE=y
+
+# Display: Simple Framebuffer + fbcon + VGA 8x16 font
+CONFIG_FB=y
+CONFIG_FB_SIMPLE=y
+CONFIG_FRAMEBUFFER_CONSOLE=y
+CONFIG_FONTS=y
+CONFIG_FONT_8x16=y
+CONFIG_CLARION_DIAG_BANDS=y
+# CONFIG_LOGO is not set
+
+# Core Filesystems & Initramfs
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_TMPFS=y
+CONFIG_PROC_FS=y
+CONFIG_SYSFS=y
+CONFIG_BINFMT_ELF=y
+CONFIG_BINFMT_SCRIPT=y
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_GZIP=y
+
+# Hardware Timer
+CONFIG_SH_TIMER_TMU=y
+
+# Memory & Device Access (/dev/mem for DIPSW and hardware registers)
+CONFIG_DEVMEM=y
+# CONFIG_STRICT_DEVMEM is not set
+# CONFIG_IO_STRICT_DEVMEM is not set
+# CONFIG_MTD is not set
+
+# Disabled subsystems
+# CONFIG_NET is not set
+# CONFIG_PCI is not set
+# CONFIG_USB_SUPPORT is not set
+# CONFIG_SOUND is not set
+
+# Logging timestamps for hardware debugging
+CONFIG_PRINTK_TIME=y

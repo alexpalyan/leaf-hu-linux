@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Device Tree Source Include for Clarion QY8 family head units
+ * SoC: Renesas R-Car M1A (R8A7778), ARM Cortex-A9
+ */
+
+/dts-v1/;
+
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+
+	aliases {
+		serial0 = &scif3;
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a9";
+			reg = <0>;
+			clock-frequency = <800000000>;
+		};
+	};
+
+	memory@8000000 {
+		device_type = "memory";
+		reg = <0x08000000 0x10000000>; /* 256 MiB RAM */
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		fb_reserved: framebuffer@10119000 {
+			reg = <0x10119000 0x000bd000>;
+			no-map;
+		};
+	};
+
+	clocks {
+		p_clk: p_clk {
+			compatible = "fixed-clock";
+			#clock-cells = <0>;
+			clock-frequency = <50380800>;
+			clock-output-names = "p_clk";
+		};
+	};
+
+	chosen {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		bootargs = "console=ttySC0,115200 console=tty0 clk_ignore_unused ignore_loglevel";
+
+		framebuffer0: framebuffer@10119400 {
+			compatible = "simple-framebuffer";
+			reg = <0x10119400 0x000bb800>;
+			width = <800>;
+			height = <480>;
+			stride = <1600>;
+			format = "r5g6b5";
+			clocks = <&p_clk>;
+		};
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		gic: interrupt-controller@fe438000 {
+			compatible = "arm,cortex-a9-gic", "arm,pl390";
+			#interrupt-cells = <3>;
+			#address-cells = <0>;
+			interrupt-controller;
+			reg = <0xfe438000 0x1000>,
+			      <0xfe430000 0x100>;
+		};
+
+		tmu0: timer@ffd80000 {
+			compatible = "renesas,tmu-r8a7778", "renesas,tmu";
+			reg = <0xffd80000 0x30>;
+			interrupt-parent = <&gic>;
+			interrupts = <0 32 4>,
+				     <0 33 4>,
+				     <0 34 4>;
+			clocks = <&p_clk>;
+			clock-names = "fck";
+			#renesas,channels = <3>;
+			status = "okay";
+		};
+
+		scif3: serial@ffe43000 {
+			compatible = "renesas,scif-r8a7778", "renesas,rcar-gen1-scif", "renesas,scif";
+			reg = <0xffe43000 0x100>;
+			interrupt-parent = <&gic>;
+			interrupts = <0 73 4>;
+			clocks = <&p_clk>;
+			clock-names = "fck";
+			status = "okay";
+		};
+
+		sdhi0: mmc@ffe4c000 {
+			compatible = "renesas,sdhi-r8a7778", "renesas,rcar-gen1-sdhi";
+			reg = <0xffe4c000 0x100>;
+			interrupt-parent = <&gic>;
+			interrupts = <0 87 4>;
+			clocks = <&p_clk>;
+			clock-names = "core";
+			status = "disabled";
+		};
+	};
+};

@@ -1,0 +1,134 @@
+--- a/arch/sh/boards/Kconfig
++++ b/arch/sh/boards/Kconfig
+@@ -395,4 +395,10 @@
+ 
+ endif
+ 
++config SH_CLARION_QY7
++	bool "Clarion QY7 board"
++	depends on CPU_SUBTYPE_SH77722
++	help
++	  Select this option for Clarion QY7 head unit (QY7221NL, QY7201NE).
++
+ endmenu
+--- a/arch/sh/boards/Makefile
++++ b/arch/sh/boards/Makefile
+@@ -20,3 +20,4 @@
+ obj-$(CONFIG_SH_LANDISK)	+= mach-landisk/
+ obj-$(CONFIG_SH_LBOX_RE2)	+= mach-lboxre2/
+ obj-$(CONFIG_SH_RSK)		+= mach-rsk/
++obj-$(CONFIG_SH_CLARION_QY7)	+= board-clarion-qy7.o
+--- a/arch/sh/kernel/cpu/sh4a/Makefile
++++ b/arch/sh/kernel/cpu/sh4a/Makefile
+@@ -6,7 +6,7 @@
+ # CPU subtype setup
+ obj-$(CONFIG_CPU_SUBTYPE_SH7757)	+= setup-sh7757.o
+ obj-$(CONFIG_CPU_SUBTYPE_SH7763)	+= setup-sh7763.o
+-obj-$(CONFIG_CPU_SUBTYPE_SH7770)	+= setup-sh7770.o
++obj-$(CONFIG_CPU_SUBTYPE_SH7770)	+= $(if $(CONFIG_SH_CLARION_QY7),,setup-sh7770.o)
+ obj-$(CONFIG_CPU_SUBTYPE_SH7780)	+= setup-sh7780.o
+ obj-$(CONFIG_CPU_SUBTYPE_SH7785)	+= setup-sh7785.o
+ obj-$(CONFIG_CPU_SUBTYPE_SH7786)	+= setup-sh7786.o intc-shx3.o
+--- a/arch/sh/boot/compressed/misc.c
++++ b/arch/sh/boot/compressed/misc.c
+@@ -70,8 +70,9 @@
+ #include "../../../../lib/decompress_unlzo.c"
+ #endif
++#include "diag-bands.h"
+ 
+ int puts(const char *s)
+ {
+-	/* This should be updated to use the sh-sci routines */
++	clarion_decomp_puts(s);
+ 	return 0;
+ }
+@@ -97,3 +98,4 @@
+ static void error(char *x)
+ {
++	clarion_decomp_band(2, 0xF800);
+ 	puts("\n\n");
+@@ -138,9 +140,11 @@
+ 	free_mem_ptr = (unsigned long)&_end;
+ 	free_mem_end_ptr = free_mem_ptr + HEAP_SIZE;
+ 
++	clarion_decomp_band(1, 0xFFE0);
+ 	puts("Uncompressing Linux... ");
+ 	cache_control(CACHE_ENABLE);
+ 	__decompress(input_data, input_len, NULL, NULL, output, 0, NULL, error);
+ 	cache_control(CACHE_DISABLE);
++	clarion_decomp_band(2, 0x07E0);
+ 	puts("Ok, booting the kernel.\n");
+ }
+--- a/arch/sh/kernel/Makefile
++++ b/arch/sh/kernel/Makefile
+@@ -33,6 +33,7 @@
+ obj-$(CONFIG_SH_STANDARD_BIOS)	+= sh_bios.o
+ obj-$(CONFIG_KGDB)		+= kgdb.o
+ obj-$(CONFIG_MODULES)		+= sh_ksyms_32.o module.o
++obj-$(CONFIG_CLARION_DIAG_BANDS) += diag-bands.o
+ obj-$(CONFIG_KEXEC)		+= machine_kexec.o relocate_kernel.o
+ obj-$(CONFIG_CRASH_DUMP)	+= crash_dump.o
+ obj-$(CONFIG_STACKTRACE)	+= stacktrace.o
+--- a/arch/sh/kernel/setup.c
++++ b/arch/sh/kernel/setup.c
+@@ -33,6 +33,7 @@
+ #include <linux/of_fdt.h>
+ #include <linux/uaccess.h>
+ #include <uapi/linux/mount.h>
++#include <linux/diag-bands.h>
+ #include <asm/io.h>
+ #include <asm/page.h>
+ #include <asm/elf.h>
+@@ -274,6 +275,7 @@
+ 
+ void __init setup_arch(char **cmdline_p)
+ {
++	clarion_diag_band_early(3, 0x001F);
+ 	enable_mmu();
+ 
+ 	ROOT_DEV = old_decode_dev(ORIG_ROOT_DEV);
+--- a/arch/sh/Kconfig
++++ b/arch/sh/Kconfig
+@@ -438,5 +438,9 @@ config CPU_SUBTYPE_SH7770
+ 	bool "Support SH7770 processor"
+ 	select CPU_SH4A
+ 
++config CPU_SUBTYPE_SH77722
++	bool "Support SH77722 processor"
++	select CPU_SH4A
++
+ config CPU_SUBTYPE_SH7780
+ 	bool "Support SH7780 processor"
+--- a/arch/sh/include/asm/processor.h
++++ b/arch/sh/include/asm/processor.h
+@@ -32,3 +32,4 @@ enum cpu_type {
+ 	/* SH-4A types */
+-	CPU_SH7763, CPU_SH7770, CPU_SH7780, CPU_SH7781, CPU_SH7785, CPU_SH7786,
++	CPU_SH7763, CPU_SH7770, CPU_SH77722,
++	CPU_SH7780, CPU_SH7781, CPU_SH7785, CPU_SH7786,
+ 	CPU_SH7723, CPU_SH7724, CPU_SH7757, CPU_SH7734, CPU_SHX3,
+--- a/arch/sh/kernel/cpu/proc.c
++++ b/arch/sh/kernel/cpu/proc.c
+@@ -22 +22,2 @@
+-	[CPU_SH7763]	= "SH7763",	[CPU_SH7770]	= "SH7770",
++	[CPU_SH7763]	= "SH7763",	[CPU_SH7770]	= "SH7770",
++	[CPU_SH77722]	= "SH77722",
+--- a/arch/sh/kernel/cpu/sh4/probe.c
++++ b/arch/sh/kernel/cpu/sh4/probe.c
+@@ -195,5 +195,9 @@
+ 		break;
+ 	}
+ 
++#ifdef CONFIG_SH_CLARION_QY7
++	boot_cpu_data.type = CPU_SH77722;
++#endif
++
+ 	/*
+ 	 * On anything that's not a direct-mapped cache, look to the CVR
+--- a/arch/sh/kernel/cpu/sh4a/Makefile
++++ b/arch/sh/kernel/cpu/sh4a/Makefile
+@@ -24,3 +24,4 @@ clock-$(CONFIG_CPU_SUBTYPE_SH7757)	:= clock-sh7757.o
+ clock-$(CONFIG_CPU_SUBTYPE_SH7763)	:= clock-sh7763.o
+ clock-$(CONFIG_CPU_SUBTYPE_SH7770)	:= clock-sh7770.o
++clock-$(CONFIG_CPU_SUBTYPE_SH77722)	:= clock-sh7770.o
+ clock-$(CONFIG_CPU_SUBTYPE_SH7780)	:= clock-sh7780.o
