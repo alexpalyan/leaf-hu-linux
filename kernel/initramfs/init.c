@@ -122,8 +122,6 @@ static int read_qy7_dipsw(uint16_t *raw, uint8_t *val)
 
 #elif defined(__arm__)
 
-#define BCTL_BASE   0x18800000
-#define BCTL_DIPSW  0x02
 #define QY8_USBPHY_BASE 0xFFE70800u
 #define QY8_USBPHY_MAP_BASE 0xFFE70000u
 #define QY8_USBPCTRL0   0x00u
@@ -142,6 +140,15 @@ static int read_qy7_dipsw(uint16_t *raw, uint8_t *val)
 static int screen_fd = -1;
 static int serial_fd = -1;
 static int report_fd = -1;
+
+static void report_only_printf(const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    if (report_fd >= 0)
+        vdprintf(report_fd, fmt, args);
+    va_end(args);
+}
 
 static void dual_printf(const char *fmt, ...)
 {
@@ -371,7 +378,6 @@ static void print_usb_inventory(int root_hubs)
             snprintf(iface_parent, sizeof(iface_parent), "%s", entry->d_name);
         DIR *sub = opendir("/sys/bus/usb/devices");
         if (sub) {
-            char iface_pending[512] = {0};
             struct dirent *iface;
             while ((iface = readdir(sub))) {
                 size_t parent_len = strlen(iface_parent);
@@ -397,22 +403,9 @@ static void print_usb_inventory(int root_hubs)
                 } else {
                     strcpy(value, "none");
                 }
-                char iface_line[512];
-                snprintf(iface_line, sizeof(iface_line), "%s i%s %s/%s/%s %s",
-                         iface->d_name, vals[0], vals[1], vals[2], vals[3], value);
-                size_t have = strlen(iface_pending), next = strlen(iface_line);
-                if (!have) {
-                    snprintf(iface_pending, sizeof(iface_pending), "%s", iface_line);
-                } else if (have + 3 + next <= 96) {
-                    dual_printf("[USB] %s | %s\n", iface_pending, iface_line);
-                    iface_pending[0] = '\0';
-                } else {
-                    dual_printf("[USB] %s\n", iface_pending);
-                    snprintf(iface_pending, sizeof(iface_pending), "%s", iface_line);
-                }
+                dual_printf("[USB] %s i%s %s/%s/%s %s\n",
+                            iface->d_name, vals[0], vals[1], vals[2], vals[3], value);
             }
-            if (iface_pending[0])
-                dual_printf("[USB] %s\n", iface_pending);
             closedir(sub);
         }
         print_usb_descriptors(entry->d_name, base);
@@ -429,74 +422,20 @@ static void print_usb_kernel_log(void)
     }
     int n = klogctl(3, buf, 262143);
     if (n <= 0) {
-        dual_printf("[USB] kernel log unavailable\n");
+        report_only_printf("[K] kernel log unavailable\n");
         free(buf);
         return;
     }
     buf[n] = '\0';
-    dual_printf("[USB] matching kernel log lines:\n");
-    char pending[512] = {0};
+    report_only_printf("[K] matching kernel log lines:\n");
     char *save = NULL;
     for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         if (contains_case(line, "usb") || contains_case(line, "cdc_acm") ||
             contains_case(line, "option") || contains_case(line, "ehci") ||
             contains_case(line, "ohci")) {
-            char *message = line;
-            char *close = strchr(message, ']');
-            if (close) {
-                message = close + 1;
-                while (*message == ' ')
-                    message++;
-            }
-            const char *prefixes[] = {
-                "usbcore: registered new interface driver ",
-                "usbcore: registered new device driver ",
-                "usbserial: USB Serial support registered for ",
-                "ehci-platform ffe70000.usb: ",
-                "ohci-platform ffe70400.usb: ",
-                "cdc_acm: USB Abstract Control Model driver for USB modems and ISDN adapters",
-                "EHCI EHCI Host Controller",
-                "EHCI new USB bus registered, assigned bus number 1",
-                "EHCI irq 19, io mem 0xffe70000",
-                "OHCI Generic Platform OHCI controller",
-                "OHCI new USB bus registered, assigned bus number 2",
-                "OHCI irq 19, io mem 0xffe70400",
-                "EHCI USB 2.0 started, EHCI 1.00",
-                "hub 1-0:1.0: ", "hub 2-0:1.0: ",
-                "usb usb1: ", "usb usb2: ", "usb 1-1: "
-            };
-            const char *shorts[] = {
-                "usbcore if ", "usbcore dev ", "usbserial ",
-                "EHCI ", "OHCI ", "cdc_acm registered",
-                "EHCI controller", "EHCI bus1 registered", "EHCI irq19 mem=ffe70000",
-                "OHCI Generic Platform", "OHCI bus2 registered", "OHCI irq19 mem=ffe70400",
-                "EHCI 2.0 started", "hub1 ", "hub2 ",
-                "usb1 ", "usb2 ", "usb1-1 "
-            };
-            char compact[512];
-            for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
-                size_t prefix_len = strlen(prefixes[i]);
-                if (!strncmp(message, prefixes[i], prefix_len)) {
-                    snprintf(compact, sizeof(compact), "%s%s", shorts[i],
-                             message + prefix_len);
-                    message = compact;
-                    break;
-                }
-            }
-            size_t have = strlen(pending), next = strlen(message);
-            if (!have) {
-                snprintf(pending, sizeof(pending), "%s", message);
-            } else if (have + 3 + next <= 96) {
-                dual_printf("[K] %s | %s\n", pending, message);
-                pending[0] = '\0';
-            } else {
-                dual_printf("[K] %s\n", pending);
-                snprintf(pending, sizeof(pending), "%s", message);
-            }
+            report_only_printf("[K] %s\n", line);
         }
     }
-    if (pending[0])
-        dual_printf("[K] %s\n", pending);
     free(buf);
 }
 
@@ -539,21 +478,108 @@ static void copy_report_to_serial(void)
     }
 }
 
-/* Read DIPSW via /dev/mem, 16-bit access only; -1 on failure */
-static int read_bctl_dipsw(uint16_t *raw)
+static int fat_volume_is_hulinux(const char *device)
 {
-    int fd = open("/dev/mem", O_RDONLY | O_SYNC);
-    if (fd < 0) {
-        return -1;
-    }
-    void *p = mmap(NULL, 0x1000, PROT_READ, MAP_SHARED, fd, BCTL_BASE);
+    unsigned char boot[512];
+    int fd = open(device, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    ssize_t n = pread(fd, boot, sizeof(boot), 0);
     close(fd);
-    if (p == MAP_FAILED) {
+    if (n != (ssize_t)sizeof(boot) || boot[510] != 0x55 || boot[511] != 0xaa)
+        return 0;
+    if (boot[11] != 0x00 || boot[12] != 0x02)
+        return 0;
+    return !memcmp(boot + 71, "HULINUX     ", 11);
+}
+
+static int copy_usb_report_to_hulinux(void)
+{
+    DIR *dir = opendir("/dev");
+    if (!dir) {
+        dual_printf("[USB] HULINUX scan cannot open /dev: %d\n", errno);
         return -1;
     }
-    *raw = *(volatile uint16_t *)((uint8_t *)p + BCTL_DIPSW);
-    munmap(p, 0x1000);
-    return 0;
+
+    char device[512] = {0};
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (strncmp(entry->d_name, "mmcblk", 6) || !strstr(entry->d_name, "p"))
+            continue;
+        char candidate[512];
+        snprintf(candidate, sizeof(candidate), "/dev/%s", entry->d_name);
+        if (fat_volume_is_hulinux(candidate)) {
+            snprintf(device, sizeof(device), "%s", candidate);
+            break;
+        }
+    }
+    closedir(dir);
+    if (!device[0]) {
+        dual_printf("[USB] HULINUX FAT volume not found\n");
+        return -1;
+    }
+
+    if (mkdir("/mnt", 0755) < 0 && errno != EEXIST) {
+        dual_printf("[USB] HULINUX mkdir /mnt failed: %d\n", errno);
+        return -1;
+    }
+    if (mkdir("/mnt/hulinux", 0755) < 0 && errno != EEXIST) {
+        dual_printf("[USB] HULINUX mkdir failed: %d\n", errno);
+        return -1;
+    }
+    if (mount(device, "/mnt/hulinux", "vfat", 0, "utf8") < 0) {
+        dual_printf("[USB] HULINUX mount %s failed: %d\n", device, errno);
+        return -1;
+    }
+
+    char target[256] = {0};
+    unsigned int run;
+    for (run = 1; run < 1000000; run++) {
+        snprintf(target, sizeof(target), "/mnt/hulinux/usb-report-%06u.txt", run);
+        if (access(target, F_OK) < 0 && errno == ENOENT)
+            break;
+    }
+    int result = -1;
+    int in = open("/tmp/usb-report.txt", O_RDONLY | O_CLOEXEC);
+    int out = run < 1000000 ? open(target, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644) : -1;
+    if (in < 0 || out < 0) {
+        dual_printf("[USB] HULINUX report copy open failed: %d\n", errno);
+    } else {
+        char buf[4096];
+        ssize_t n;
+        result = 0;
+        while ((n = read(in, buf, sizeof(buf))) > 0) {
+            ssize_t off = 0;
+            while (off < n) {
+                ssize_t written = write(out, buf + off, (size_t)(n - off));
+                if (written < 0 && errno == EINTR)
+                    continue;
+                if (written <= 0) {
+                    result = -1;
+                    break;
+                }
+                off += written;
+            }
+            if (result < 0)
+                break;
+        }
+        if (n < 0 || fsync(out) < 0)
+            result = -1;
+    }
+    if (in >= 0)
+        close(in);
+    if (out >= 0)
+        close(out);
+    sync();
+    if (umount("/mnt/hulinux") < 0) {
+        dual_printf("[USB] HULINUX umount failed: %d\n", errno);
+        return -1;
+    }
+    if (result == 0)
+        dual_printf("[USB] report saved: usb-report-%06u.txt (run %u)\n", run, run);
+    else
+        dual_printf("[USB] report copy failed\n");
+    return result;
 }
 
 #endif
@@ -661,17 +687,6 @@ int main(int argc, char *argv[])
     serial_fd = open("/dev/ttySC0", O_WRONLY | O_NOCTTY | O_CLOEXEC);
     report_fd = open("/tmp/usb-report.txt",
                      O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (screen_fd >= 0)
-        dprintf(screen_fd, "\033[2J\033[H");
-
-    dual_printf("QY8652NB Linux 6.6 R8A7778 | tty0 + SCIF3\n");
-
-    uint16_t bctl = 0;
-    if (read_bctl_dipsw(&bctl) == 0) {
-        dual_printf("[INIT] DIPSW=%u (0x%08x=%04x)\n", bctl & 7, BCTL_BASE + BCTL_DIPSW, bctl);
-    } else {
-        dual_printf("[INIT] DIPSW read failed\n");
-    }
 
     init_qy8_usb_phy();
     report_qy8_usb();
@@ -680,6 +695,7 @@ int main(int argc, char *argv[])
         close(report_fd);
         report_fd = -1;
     }
+    copy_usb_report_to_hulinux();
     dprintf(screen_fd, "full log: /tmp/usb-report.txt\n");
 #endif
 
@@ -709,18 +725,7 @@ int main(int argc, char *argv[])
                     }
                 }
 #elif defined(__arm__)
-                setsid();
-                int ctty = open("/dev/tty0", O_RDWR);
-                if (ctty < 0 || ioctl(ctty, TIOCSCTTY, 0) < 0) {
-                    if (ctty >= 0)
-                        close(ctty);
-                    exit(126);
-                }
-                dup2(ctty, STDIN_FILENO);
-                dup2(ctty, STDOUT_FILENO);
-                dup2(ctty, STDERR_FILENO);
-                if (ctty > STDERR_FILENO)
-                    close(ctty);
+                /* Inherit init's stdio; tty0 shell does not need a new ctty. */
 #endif
                 char *shell_args[] = { "/bin/sh", NULL };
                 execv("/bin/sh", shell_args);

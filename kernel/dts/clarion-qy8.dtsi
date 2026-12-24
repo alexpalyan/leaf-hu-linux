@@ -114,7 +114,9 @@
 			interrupts = <0 87 4>;
 			clocks = <&p_clk>;
 			clock-names = "core";
-			status = "disabled";
+			bus-width = <4>;
+			non-removable;
+			status = "okay";
 		};
 
 		/* QY8 EHCI and OHCI share the demultiplexed GIC SPI 44 line. */
