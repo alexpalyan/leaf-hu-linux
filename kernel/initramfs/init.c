@@ -163,14 +163,14 @@ static int init_qy8_usb_phy(void)
 {
     int fd = open("/dev/mem", O_RDWR | O_SYNC);
     if (fd < 0) {
-        dual_printf("[USB PHY] /dev/mem open failed: %d\n", errno);
+        dual_printf("[PHY] /dev/mem open failed: %d\n", errno);
         return -1;
     }
     uint8_t *map = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE,
                         MAP_SHARED, fd, QY8_USBPHY_MAP_BASE);
     close(fd);
     if (map == MAP_FAILED) {
-        dual_printf("[USB PHY] mmap 0x%08x failed: %d\n", QY8_USBPHY_MAP_BASE, errno);
+        dual_printf("[PHY] mmap 0x%08x failed: %d\n", QY8_USBPHY_MAP_BASE, errno);
         return -1;
     }
     volatile uint32_t *regs = (volatile uint32_t *)(map +
@@ -179,25 +179,26 @@ static int init_qy8_usb_phy(void)
     uint32_t pctrl0 = regs[QY8_USBPCTRL0 / 4];
     uint32_t pctrl1 = regs[QY8_USBPCTRL1 / 4];
     uint32_t status = regs[QY8_USBST / 4];
-    dual_printf("[USB PHY] initial PCTRL0=%08x PCTRL1=%08x USBST=%08x\n",
+    dual_printf("[PHY] PCTRL0=%08x PCTRL1=%08x USBST=%08x\n",
                 pctrl0, pctrl1, status);
     if (status == (QY8_ST_ACT | QY8_ST_PLL)) {
-        dual_printf("[USB PHY] already ready; no writes (OK)\n");
+        dual_printf("[PHY] already ready; no writes (OK)\n");
         munmap(map, 0x1000);
         return 0;
     }
 
     regs[QY8_USBPCTRL1 / 4] = QY8_PHY_ENB;
     pctrl1 = regs[QY8_USBPCTRL1 / 4];
-    dual_printf("[USB PHY] PCTRL1 <- PHY_ENB: %08x\n", pctrl1);
+    uint32_t pctrl1_step1 = pctrl1;
     regs[QY8_USBPCTRL1 / 4] = QY8_PHY_ENB | QY8_PLL_ENB;
     pctrl1 = regs[QY8_USBPCTRL1 / 4];
-    dual_printf("[USB PHY] PCTRL1 <- PHY_ENB|PLL_ENB: %08x\n", pctrl1);
+    dual_printf("[PHY] PCTRL1 step1=%08x step2=%08x\n", pctrl1_step1, pctrl1);
     /* rcar_phy_platform_data.ferrite_bead defaults false: HSQCTL1=0, HSQCTL2=7. */
     regs[QY8_HSQCTL1 / 4] = 0;
-    dual_printf("[USB PHY] HSQCTL1 <- ferrite_bead=0: %08x\n", regs[QY8_HSQCTL1 / 4]);
+    uint32_t hsqctl1 = regs[QY8_HSQCTL1 / 4];
     regs[QY8_HSQCTL2 / 4] = 7;
-    dual_printf("[USB PHY] HSQCTL2 <- ferrite_bead=0: %08x\n", regs[QY8_HSQCTL2 / 4]);
+    dual_printf("[PHY] HSQCTL1=%08x HSQCTL2=%08x ferrite=0\n",
+                hsqctl1, regs[QY8_HSQCTL2 / 4]);
 
     int attempt;
     for (attempt = 0; attempt < 1024; attempt++) {
@@ -206,7 +207,7 @@ static int init_qy8_usb_phy(void)
         if (status == (QY8_ST_ACT | QY8_ST_PLL))
             break;
     }
-    dual_printf("[USB PHY] USBST poll=%d value=%08x (%s)\n",
+    dual_printf("[PHY] USBST poll=%d value=%08x (%s)\n",
                 attempt < 1024 ? attempt + 1 : 1024, status,
                 status == (QY8_ST_ACT | QY8_ST_PLL) ? "ready" : "TIMEOUT");
     if (status != (QY8_ST_ACT | QY8_ST_PLL)) {
@@ -216,17 +217,17 @@ static int init_qy8_usb_phy(void)
 
     regs[QY8_USBPCTRL1 / 4] = QY8_PHY_ENB | QY8_PLL_ENB | QY8_PHY_RST;
     pctrl1 = regs[QY8_USBPCTRL1 / 4];
-    dual_printf("[USB PHY] PCTRL1 <- PHY_ENB|PLL_ENB|PHY_RST: %08x\n", pctrl1);
+    uint32_t pctrl1_step3 = pctrl1;
     /* v4.4 driver uses zeroed rcar_phy_platform_data for unspecified board pins. */
     regs[QY8_USBPCTRL0 / 4] = 0;
-    dual_printf("[USB PHY] PCTRL0 <- default platform data: %08x\n",
-                regs[QY8_USBPCTRL0 / 4]);
+    uint32_t pctrl0_after = regs[QY8_USBPCTRL0 / 4];
+    dual_printf("[PHY] PCTRL1 step3=%08x PCTRL0 pdata-default=%08x\n",
+                pctrl1_step3, pctrl0_after);
     regs[QY8_USBEH0 / 4] = 0;
-    dual_printf("[USB PHY] USBEH0 <- little-endian alignment: %08x\n", regs[QY8_USBEH0 / 4]);
+    uint32_t usbeh0 = regs[QY8_USBEH0 / 4];
     regs[QY8_USBOH0 / 4] = 0;
-    dual_printf("[USB PHY] USBOH0 <- little-endian alignment: %08x\n",
-                regs[QY8_USBOH0 / 4]);
-    dual_printf("[USB PHY] init result OK\n");
+    dual_printf("[PHY] USBEH0=%08x USBOH0=%08x init OK\n",
+                usbeh0, regs[QY8_USBOH0 / 4]);
     munmap(map, 0x1000);
     return 0;
 }
@@ -273,10 +274,22 @@ static int count_usb_devices(void)
     return count;
 }
 
+static int kernel_has_usb_enumeration(void)
+{
+    char buf[65536];
+    int n = klogctl(3, buf, sizeof(buf) - 1);
+    if (n <= 0)
+        return 0;
+    buf[n] = '\0';
+    return strstr(buf, "new high-speed USB device") ||
+           strstr(buf, "new full-speed USB device") ||
+           strstr(buf, "new low-speed USB device");
+}
+
 static int wait_usb_devices(unsigned int seconds)
 {
     for (unsigned int elapsed = 0; elapsed <= seconds; elapsed++) {
-        if (count_usb_devices() > 0) {
+        if (count_usb_devices() > 0 && kernel_has_usb_enumeration()) {
             sleep(1);
             return 1;
         }
@@ -350,7 +363,6 @@ static void print_usb_descriptors(const char *device, const char *base)
     unsigned char data[4096];
     size_t n = fread(data, 1, sizeof(data), f);
     fclose(f);
-    dual_printf("[USB] %s descriptors bytes=%zu (hex)\n", device, n);
     for (size_t off = 0; off < n; off += 16) {
         dual_printf("[USB] %04zx:", off);
         size_t end = off + 16 < n ? off + 16 : n;
@@ -360,7 +372,7 @@ static void print_usb_descriptors(const char *device, const char *base)
     }
 }
 
-static void print_usb_inventory(void)
+static void print_usb_inventory(int root_hubs)
 {
     DIR *dir = opendir("/sys/bus/usb/devices");
     if (!dir) {
@@ -370,6 +382,9 @@ static void print_usb_inventory(void)
     struct dirent *entry;
     while ((entry = readdir(dir))) {
         if (strchr(entry->d_name, ':'))
+            continue;
+        if ((root_hubs && strchr(entry->d_name, '-')) ||
+            (!root_hubs && !strchr(entry->d_name, '-')))
             continue;
         char base[512], path[768], vendor[32], product_id[32];
         snprintf(base, sizeof(base), "/sys/bus/usb/devices/%s", entry->d_name);
@@ -398,6 +413,7 @@ static void print_usb_inventory(void)
             snprintf(iface_parent, sizeof(iface_parent), "%s", entry->d_name);
         DIR *sub = opendir("/sys/bus/usb/devices");
         if (sub) {
+            char iface_pending[512] = {0};
             struct dirent *iface;
             while ((iface = readdir(sub))) {
                 size_t parent_len = strlen(iface_parent);
@@ -423,9 +439,22 @@ static void print_usb_inventory(void)
                 } else {
                     strcpy(value, "none");
                 }
-                dual_printf("[USB] %s i=%s class=%s/%s/%s drv=%s\n",
-                            iface->d_name, vals[0], vals[1], vals[2], vals[3], value);
+                char iface_line[512];
+                snprintf(iface_line, sizeof(iface_line), "%s i%s %s/%s/%s %s",
+                         iface->d_name, vals[0], vals[1], vals[2], vals[3], value);
+                size_t have = strlen(iface_pending), next = strlen(iface_line);
+                if (!have) {
+                    snprintf(iface_pending, sizeof(iface_pending), "%s", iface_line);
+                } else if (have + 3 + next <= 96) {
+                    dual_printf("[USB] %s | %s\n", iface_pending, iface_line);
+                    iface_pending[0] = '\0';
+                } else {
+                    dual_printf("[USB] %s\n", iface_pending);
+                    snprintf(iface_pending, sizeof(iface_pending), "%s", iface_line);
+                }
             }
+            if (iface_pending[0])
+                dual_printf("[USB] %s\n", iface_pending);
             closedir(sub);
         }
         print_usb_descriptors(entry->d_name, base);
@@ -461,6 +490,41 @@ static void print_usb_kernel_log(void)
                 while (*message == ' ')
                     message++;
             }
+            const char *prefixes[] = {
+                "usbcore: registered new interface driver ",
+                "usbcore: registered new device driver ",
+                "usbserial: USB Serial support registered for ",
+                "ehci-platform ffe70000.usb: ",
+                "ohci-platform ffe70400.usb: ",
+                "cdc_acm: USB Abstract Control Model driver for USB modems and ISDN adapters",
+                "EHCI EHCI Host Controller",
+                "EHCI new USB bus registered, assigned bus number 1",
+                "EHCI irq 19, io mem 0xffe70000",
+                "OHCI Generic Platform OHCI controller",
+                "OHCI new USB bus registered, assigned bus number 2",
+                "OHCI irq 19, io mem 0xffe70400",
+                "EHCI USB 2.0 started, EHCI 1.00",
+                "hub 1-0:1.0: ", "hub 2-0:1.0: ",
+                "usb usb1: ", "usb usb2: ", "usb 1-1: "
+            };
+            const char *shorts[] = {
+                "usbcore if ", "usbcore dev ", "usbserial ",
+                "EHCI ", "OHCI ", "cdc_acm registered",
+                "EHCI controller", "EHCI bus1 registered", "EHCI irq19 mem=ffe70000",
+                "OHCI Generic Platform", "OHCI bus2 registered", "OHCI irq19 mem=ffe70400",
+                "EHCI 2.0 started", "hub1 ", "hub2 ",
+                "usb1 ", "usb2 ", "usb1-1 "
+            };
+            char compact[512];
+            for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+                size_t prefix_len = strlen(prefixes[i]);
+                if (!strncmp(message, prefixes[i], prefix_len)) {
+                    snprintf(compact, sizeof(compact), "%s%s", shorts[i],
+                             message + prefix_len);
+                    message = compact;
+                    break;
+                }
+            }
             size_t have = strlen(pending), next = strlen(message);
             if (!have) {
                 snprintf(pending, sizeof(pending), "%s", message);
@@ -480,15 +544,22 @@ static void print_usb_kernel_log(void)
 
 static void report_qy8_usb(void)
 {
-    dual_printf("[USB] waiting up to 10 s for sysfs devices\n");
-    if (!wait_usb_devices(10)) {
-        int e = rebind_platform_driver("ehci-platform");
-        int o = rebind_platform_driver("ohci-platform");
-        dual_printf("[USB] controller rebind ehci=%d ohci=%d; waiting 10 s\n", e, o);
-        wait_usb_devices(10);
+    int found = wait_usb_devices(10);
+    int ehci = -1, ohci = -1;
+    if (!found) {
+        ehci = rebind_platform_driver("ehci-platform");
+        ohci = rebind_platform_driver("ohci-platform");
+        found = wait_usb_devices(10);
     }
-    print_usb_inventory();
+    for (unsigned int settle = 0; settle < 5 && count_usb_devices() == 0; settle++)
+        sleep(1);
+    print_usb_inventory(1);
+    sleep(1);
+    print_usb_inventory(0);
+    sleep(1);
     print_usb_kernel_log();
+    dual_printf("[USB] downstream=%s ehci-rebind=%d ohci-rebind=%d\n",
+                count_usb_devices() > 0 ? "yes" : "no", ehci, ohci);
 }
 
 /* Read DIPSW via /dev/mem, 16-bit access only; -1 on failure */
@@ -624,8 +695,15 @@ int main(int argc, char *argv[])
     }
 
     init_qy8_usb_phy();
-    report_qy8_usb();
     fflush(stdout);
+
+    /* Let the USB hub worker run after the shell is available, then report. */
+    pid_t usb_report_pid = fork();
+    if (usb_report_pid == 0) {
+        sleep(1);
+        report_qy8_usb();
+        _exit(0);
+    }
 #endif
 
     /* Setup environment for BusyBox shell */
