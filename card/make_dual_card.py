@@ -3,12 +3,14 @@
 """
 Dual SD Card Image Generator for Clarion QY7 and QY8 Head Units.
 
-Creates an autonomous unified bootable SD card from scratch (zero base image dependency):
+Creates the unified bootable SD card from scratch with no base-image dependency:
 - MBR partition table @ LBA 0 pointing to FAT32 volume "HULINUX" (256 MiB)
+- CLARION ID marker and matching partition map @ LBA 1
 - Telemetry marker sectors (QY8 @ 0x800..0x805, QY7 @ 0x810..0x814)
 - QY7 update slots (Main @ LBA 0x1F000, Mirror @ LBA 0x24000): qy7-boot + Linux SH-4A kernel
 - QY8 update slot (UPNK @ LBA 0xA3000): hu-boot + Linux ARMv7 kernel with DTB
-- Standalone FAT32 partition @ first 1-MiB aligned LBA following QY8 slot
+- Erased System SD reserve with synthesized BASS and MPUP headers
+- FAT32 HULINUX volume starting at LBA 0xD9001
 
 Strictly validates LBA ranges to guarantee zero overlap.
 """
@@ -21,10 +23,10 @@ import argparse
 from pathlib import Path
 
 SECTOR_SIZE = 512
-ALIGN_1MB_SECTORS = 2048 # 1 MiB in 512-byte sectors
 
 # Standard LBA locations
 LBA_MBR               = 0x000   # LBA 0 (Master Boot Record)
+LBA_CLARION_ID        = 0x001   # Vendor marker and matching partition map
 LBA_QY8_MARKERS_START = 0x800   # LBA 2048 (offset 0x00100000)
 LBA_QY8_MARKERS_END   = 0x805   # LBA 2053 (6 sectors)
 
@@ -34,6 +36,11 @@ LBA_QY7_MARKERS_END   = 0x814   # LBA 2068 (5 sectors)
 LBA_QY7_SLOT1_START   = 0x1F000 # LBA 126976 (offset 0x03E00000)
 LBA_QY7_SLOT2_START   = 0x24000 # LBA 147456 (offset 0x04800000)
 LBA_QY8_SLOT_START    = 0xA3000 # LBA 667648 (offset 0x14600000)
+LBA_QY8_FAT_START     = 0xD9001 # System SD-compatible FAT start
+LBA_SYSTEM_BASS       = 0xC1000
+LBA_SYSTEM_MPUP_START = 0xC3806
+LBA_SYSTEM_MPUP_END   = 0xC3807
+BASS_DECLARED_SECTORS = 0x3F1
 
 FAT_PARTITION_SECTORS = 256 * 2048 # 256 MiB = 524288 sectors
 
@@ -152,6 +159,40 @@ def validate_lba_ranges(ranges):
             )
     return sorted_ranges
 
+def fill_lba_range(file_obj, start_lba: int, end_lba: int, value: int) -> None:
+    """Fill an inclusive LBA range without allocating its full size in RAM."""
+    if end_lba < start_lba:
+        return
+    file_obj.seek(start_lba * SECTOR_SIZE)
+    remaining = (end_lba - start_lba + 1) * SECTOR_SIZE
+    chunk = bytes([value]) * (1024 * 1024)
+    while remaining:
+        count = min(remaining, len(chunk))
+        file_obj.write(chunk[:count])
+        remaining -= count
+
+def create_bass_header_sector() -> bytes:
+    """Synthesize the checked BASS sector header without importing artwork."""
+    sector = bytearray(SECTOR_SIZE)
+    sector[:4] = b"BASS"
+    struct.pack_into("<I", sector, 4, BASS_DECLARED_SECTORS)
+    sector[-4:] = b"BASS"
+    return bytes(sector)
+
+def create_mpup_sector() -> bytes:
+    """Synthesize the checked MPUP/PPUP header used at both fixed LBAs."""
+    sector = bytearray(SECTOR_SIZE)
+    sector[:4] = b"MPUP"
+    for offset in (0x10, 0x20, 0x30):
+        struct.pack_into("<I", sector, offset, 1)
+    checksum = sum(
+        struct.unpack_from("<I", sector, offset)[0]
+        for offset in range(0, 0x40, 4)
+    ) & 0xFFFFFFFF
+    struct.pack_into("<I", sector, 0x40, checksum)
+    assert sector[0x40:0x44] == b"PPUP"
+    return bytes(sector)
+
 def create_mbr(fat_start_lba: int, fat_sectors: int) -> bytes:
     """Creates a standard MBR with a single FAT32 LBA partition."""
     mbr = bytearray(SECTOR_SIZE)
@@ -164,6 +205,12 @@ def create_mbr(fat_start_lba: int, fat_sectors: int) -> bytes:
     struct.pack_into("<I", mbr, 0x1CA, fat_sectors)   # Sector count
     mbr[0x1FE:0x200] = b"\x55\xAA"           # MBR signature
     return bytes(mbr)
+
+def create_clarion_id_sector(fat_start_lba: int, fat_sectors: int) -> bytes:
+    """Creates the vendor marker sector with this image's own FAT partition map."""
+    sector = bytearray(create_mbr(fat_start_lba, fat_sectors))
+    sector[:10] = b"CLARION ID"
+    return bytes(sector)
 
 def normalize_fat32_readme_timestamp(fat_image: Path, source_date_epoch: int) -> None:
     """Set all README.txt FAT timestamps from SOURCE_DATE_EPOCH."""
@@ -229,7 +276,6 @@ def main():
     parser.add_argument("--qy8-boot", required=True, type=Path, help="hu-boot.bin path")
     parser.add_argument("--qy8-kernel", required=True, type=Path, help="qy8 zImage-dtb path")
     parser.add_argument("--fat-img", required=True, type=Path, help="Pre-formatted FAT32 partition image")
-
     args = parser.parse_args()
 
     source_date_epoch = os.environ.get("SOURCE_DATE_EPOCH")
@@ -239,6 +285,11 @@ def main():
     print("=================================================================")
     print(" Unified Clarion Dual-Slot SD Card Generator (from scratch)")
     print("=================================================================")
+    expected_fat_bytes = FAT_PARTITION_SECTORS * SECTOR_SIZE
+    if args.fat_img.stat().st_size != expected_fat_bytes:
+        raise ValueError(
+            f"FAT image must be exactly {expected_fat_bytes} bytes, got {args.fat_img.stat().st_size}"
+        )
 
     # 1. Build slot byte streams
     print("[1] Building QY7 slot payload...")
@@ -251,11 +302,27 @@ def main():
     qy8_slot_sectors = len(qy8_slot_data) // SECTOR_SIZE
     print(f"    QY8 slot size: {len(qy8_slot_data)} bytes ({qy8_slot_sectors} sectors)")
 
-    # 2. Compute 1-MiB aligned start LBA for FAT partition after QY8 slot
+    # 2. Set the fixed System SD-compatible FAT location and reserved gap.
     qy8_end_lba = LBA_QY8_SLOT_START + qy8_slot_sectors - 1
-    fat_start_lba = ((qy8_end_lba + 1 + ALIGN_1MB_SECTORS - 1) // ALIGN_1MB_SECTORS) * ALIGN_1MB_SECTORS
+    fat_start_lba = LBA_QY8_FAT_START
+    if qy8_end_lba >= fat_start_lba:
+        raise ValueError(
+            f"QY8 UPNK ends at 0x{qy8_end_lba:X}, overlapping FAT at 0x{fat_start_lba:X}"
+        )
     fat_sectors = FAT_PARTITION_SECTORS
     fat_end_lba = fat_start_lba + fat_sectors - 1
+    system_reserve_start = qy8_end_lba + 1
+    system_reserve_end = fat_start_lba - 1
+    for name, start_lba, end_lba in (
+        ("BASS", LBA_SYSTEM_BASS, LBA_SYSTEM_BASS),
+        ("MPUP", LBA_SYSTEM_MPUP_START, LBA_SYSTEM_MPUP_END),
+    ):
+        if start_lba < system_reserve_start or end_lba > system_reserve_end:
+            raise ValueError(
+                f"{name} [0x{start_lba:X}..0x{end_lba:X}] overlaps UPNK/FAT "
+                f"or is outside the System SD reserve "
+                f"[0x{system_reserve_start:X}..0x{system_reserve_end:X}]"
+            )
 
     total_sectors = fat_end_lba + 1
     total_bytes = total_sectors * SECTOR_SIZE
@@ -264,15 +331,22 @@ def main():
     card_bytes = 1
     while card_bytes < total_bytes:
         card_bytes <<= 1
+    card_sectors = card_bytes // SECTOR_SIZE
+    if fat_end_lba >= card_sectors:
+        raise ValueError(
+            f"256-MiB FAT ends at LBA 0x{fat_end_lba:X}, beyond card capacity 0x{card_sectors - 1:X}"
+        )
 
     # 3. Define and validate all LBA ranges
     ranges = [
         ("MBR Sector",      LBA_MBR,               LBA_MBR),
+        ("CLARION ID",      LBA_CLARION_ID,        LBA_CLARION_ID),
         ("QY8 Markers",     LBA_QY8_MARKERS_START, LBA_QY8_MARKERS_END),
         ("QY7 Markers",     LBA_QY7_MARKERS_START, LBA_QY7_MARKERS_END),
         ("QY7 Main Slot",   LBA_QY7_SLOT1_START,   LBA_QY7_SLOT1_START + qy7_slot_sectors - 1),
         ("QY7 Mirror Slot", LBA_QY7_SLOT2_START,   LBA_QY7_SLOT2_START + qy7_slot_sectors - 1),
         ("QY8 UPNK Slot",   LBA_QY8_SLOT_START,    qy8_end_lba),
+        ("QY8 System SD reserve", system_reserve_start, system_reserve_end),
         ("FAT32 (HULINUX)", fat_start_lba,         fat_end_lba),
     ]
 
@@ -287,6 +361,8 @@ def main():
 
     validate_lba_ranges(ranges)
     print("✓ All LBA ranges validated successfully: ZERO OVERLAPS.")
+    print(f"✓ Fixed layout: FAT start 0x{fat_start_lba:X}; "
+          f"256 MiB fits in {card_bytes // (1024*1024)}-MiB card.")
 
     # 4. Allocate clean raw image from scratch
     print(f"\n[4] Allocating zeroed image file from scratch ({card_bytes} bytes, {card_bytes // (1024*1024)} MiB)...")
@@ -304,6 +380,11 @@ def main():
         f.seek(0)
         f.write(mbr)
 
+        # Write the vendor marker at LBA 1 and a partition map matching this layout.
+        print("[5a] Writing CLARION ID and FAT32 partition map @ LBA 1...")
+        f.seek(LBA_CLARION_ID * SECTOR_SIZE)
+        f.write(create_clarion_id_sector(fat_start_lba, fat_sectors))
+
         # Write QY7 Main Slot
         print(f"[6] Writing QY7 Main Slot @ LBA 0x{LBA_QY7_SLOT1_START:X} (offset 0x{LBA_QY7_SLOT1_START*SECTOR_SIZE:X})...")
         f.seek(LBA_QY7_SLOT1_START * SECTOR_SIZE)
@@ -318,6 +399,17 @@ def main():
         print(f"[8] Writing QY8 UPNK Slot @ LBA 0x{LBA_QY8_SLOT_START:X} (offset 0x{LBA_QY8_SLOT_START*SECTOR_SIZE:X})...")
         f.seek(LBA_QY8_SLOT_START * SECTOR_SIZE)
         f.write(qy8_slot_data)
+
+        # The System SD window between UPNK and FAT is an erased reserve.
+        print(f"[8a] Filling post-UPNK System SD reserve with FF through LBA 0x{fat_start_lba - 1:X}...")
+        fill_lba_range(f, qy8_end_lba + 1, fat_start_lba - 1, 0xFF)
+        print("[8b] Writing synthesized BASS header @ LBA 0xC1000...")
+        f.seek(LBA_SYSTEM_BASS * SECTOR_SIZE)
+        f.write(create_bass_header_sector())
+        print("[8c] Writing synthesized MPUP headers @ LBA 0xC3806..0xC3807...")
+        mpup_sector = create_mpup_sector()
+        f.seek(LBA_SYSTEM_MPUP_START * SECTOR_SIZE)
+        f.write(mpup_sector * (LBA_SYSTEM_MPUP_END - LBA_SYSTEM_MPUP_START + 1))
 
         # Write pre-formatted FAT32 volume
         print(f"[9] Inscribing FAT32 HULINUX partition @ LBA 0x{fat_start_lba:X} (offset 0x{fat_start_lba*SECTOR_SIZE:X})...")

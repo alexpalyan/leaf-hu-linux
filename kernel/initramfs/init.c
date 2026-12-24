@@ -16,7 +16,6 @@
 #include <errno.h>
 #include <stdint.h>
 #include <stdarg.h>
-
 #if defined(__sh__)
 static volatile sig_atomic_t power_action;
 static int screen_fd = -1;
@@ -139,6 +138,7 @@ static int read_bctl_dipsw(uint16_t *raw)
     munmap(p, 0x1000);
     return 0;
 }
+
 #endif
 
 int main(int argc, char *argv[])
