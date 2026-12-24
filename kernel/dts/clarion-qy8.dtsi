@@ -115,6 +115,7 @@
 			clocks = <&p_clk>;
 			clock-names = "core";
 			bus-width = <4>;
+			voltage-ranges = <3300 3300>;
 			non-removable;
 			status = "okay";
 		};

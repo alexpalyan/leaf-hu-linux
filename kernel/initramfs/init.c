@@ -455,6 +455,87 @@ static void report_qy8_usb(void)
                 found ? "enumerated" : "timeout");
 }
 
+static void report_qy8_sdhi(void)
+{
+    const char *device = "/sys/bus/platform/devices/ffe4c000.mmc";
+    DIR *dir = opendir("/sys/bus/platform/drivers");
+    if (!dir) {
+        dual_printf("[USB] SDHI platform driver list unavailable: %d\n", errno);
+    } else {
+        struct dirent *entry;
+        int found = 0;
+        while ((entry = readdir(dir))) {
+            if (contains_case(entry->d_name, "sdhi")) {
+                dual_printf("[USB] SDHI platform driver: %s\n", entry->d_name);
+                found = 1;
+            }
+        }
+        if (!found)
+            dual_printf("[USB] no SDHI platform driver registered\n");
+        closedir(dir);
+    }
+
+    char target[512];
+    ssize_t n = readlink("/sys/bus/platform/devices/ffe4c000.mmc/driver",
+                         target, sizeof(target) - 1);
+    if (n < 0) {
+        dual_printf("[USB] SDHI0 driver binding: none (errno=%d)\n", errno);
+    } else {
+        target[n] = '\0';
+        const char *name = strrchr(target, '/');
+        dual_printf("[USB] SDHI0 driver binding: %s\n", name ? name + 1 : target);
+    }
+
+    char path[512];
+    snprintf(path, sizeof(path), "%s/waiting_for_supplier", device);
+    FILE *waiting = fopen(path, "r");
+    if (!waiting) {
+        dual_printf("[USB] SDHI0 waiting_for_supplier unavailable: %d\n", errno);
+    } else {
+        char value[64] = { 0 };
+        if (fgets(value, sizeof(value), waiting))
+            dual_printf("[USB] SDHI0 waiting_for_supplier: %s", value);
+        else
+            dual_printf("[USB] SDHI0 waiting_for_supplier: empty\n");
+        fclose(waiting);
+    }
+
+    dir = opendir(device);
+    if (dir) {
+        struct dirent *entry;
+        while ((entry = readdir(dir))) {
+            if (strncmp(entry->d_name, "supplier:", 9) != 0)
+                continue;
+            snprintf(path, sizeof(path), "%s/%s", device, entry->d_name);
+            n = readlink(path, target, sizeof(target) - 1);
+            if (n < 0) {
+                dual_printf("[USB] SDHI0 %s: unavailable (%d)\n", entry->d_name, errno);
+                continue;
+            }
+            target[n] = '\0';
+            dual_printf("[USB] SDHI0 %s -> %s\n", entry->d_name, target);
+        }
+        closedir(dir);
+    }
+
+    FILE *deferred = fopen("/sys/kernel/debug/devices_deferred", "r");
+    if (!deferred) {
+        report_only_printf("[K] deferred-probe diagnostics unavailable: %d\n", errno);
+        return;
+    }
+    char line[512];
+    int found = 0;
+    while (fgets(line, sizeof(line), deferred)) {
+        if (strstr(line, "ffe4c000.mmc")) {
+            report_only_printf("[K] deferred SDHI0: %s", line);
+            found = 1;
+        }
+    }
+    fclose(deferred);
+    if (!found)
+        report_only_printf("[K] SDHI0 absent from devices_deferred\n");
+}
+
 static void copy_report_to_serial(void)
 {
     if (report_fd < 0 || serial_fd < 0)
@@ -595,6 +676,10 @@ int main(int argc, char *argv[])
     mount("proc", "/proc", "proc", 0, NULL);
     mount("sysfs", "/sys", "sysfs", 0, NULL);
     mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+#if defined(__arm__)
+    mkdir("/sys/kernel/debug", 0755);
+    mount("debugfs", "/sys/kernel/debug", "debugfs", 0, NULL);
+#endif
 
     /* Start with the framebuffer console; QY7 switches all stdio to SCIF6. */
     int cons = open("/dev/console", O_RDWR);
@@ -690,6 +775,7 @@ int main(int argc, char *argv[])
 
     init_qy8_usb_phy();
     report_qy8_usb();
+    report_qy8_sdhi();
     copy_report_to_serial();
     if (report_fd >= 0) {
         close(report_fd);
@@ -725,7 +811,18 @@ int main(int argc, char *argv[])
                     }
                 }
 #elif defined(__arm__)
-                /* Inherit init's stdio; tty0 shell does not need a new ctty. */
+                if (setsid() >= 0) {
+                    int ctty = open("/dev/tty0", O_RDWR);
+                    if (ctty >= 0) {
+                        if (ioctl(ctty, TIOCSCTTY, 0) == 0) {
+                            dup2(ctty, STDIN_FILENO);
+                            dup2(ctty, STDOUT_FILENO);
+                            dup2(ctty, STDERR_FILENO);
+                        }
+                        if (ctty > STDERR_FILENO)
+                            close(ctty);
+                    }
+                }
 #endif
                 char *shell_args[] = { "/bin/sh", NULL };
                 execv("/bin/sh", shell_args);
