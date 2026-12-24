@@ -51,6 +51,14 @@
 		};
 	};
 
+	sdhi0_vcc: regulator-sdhi0-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "sdhi0-3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+	};
+
 	chosen {
 		#address-cells = <1>;
 		#size-cells = <1>;
@@ -114,8 +122,9 @@
 			interrupts = <0 87 4>;
 			clocks = <&p_clk>;
 			clock-names = "core";
+			vmmc-supply = <&sdhi0_vcc>;
+			vqmmc-supply = <&sdhi0_vcc>;
 			bus-width = <4>;
-			voltage-ranges = <3300 3300>;
 			non-removable;
 			status = "okay";
 		};
