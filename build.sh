@@ -19,7 +19,7 @@ export CACHE_DIR="${CACHE_DIR:-${OUT_DIR}/cache}"
 
 CARD_OUT="${OUT_DIR}/linux-card.img"
 FAT_IMG="${WORK_DIR}/fat32_hulinux.img"
-SOURCE_DATE_EPOCH="$(git -C "${SCRIPT_DIR}" log -1 --format=%ct -- kernel/files)"
+SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "${SCRIPT_DIR}" log -1 --format=%ct -- kernel/files)}"
 export SOURCE_DATE_EPOCH
 
 QY7_LOADER_OUT="${OUT_DIR}/qy7-loader"

@@ -16,6 +16,9 @@
 #include <errno.h>
 #include <stdint.h>
 #include <stdarg.h>
+#if defined(__arm__)
+#include <dirent.h>
+#endif
 
 #if defined(__sh__)
 static volatile sig_atomic_t power_action;
@@ -138,6 +141,98 @@ static int read_bctl_dipsw(uint16_t *raw)
     *raw = *(volatile uint16_t *)((uint8_t *)p + BCTL_DIPSW);
     munmap(p, 0x1000);
     return 0;
+}
+
+static int read_text_file(const char *path, char *buf, size_t size)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return -1;
+    }
+    if (!fgets(buf, size, f)) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    buf[strcspn(buf, "\r\n")] = '\0';
+    return 0;
+}
+
+static int count_named_devices(const char *prefix)
+{
+    int count = 0;
+    for (int i = 0; i < 32; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/%s%d", prefix, i);
+        if (access(path, F_OK) == 0) {
+            count++;
+        }
+    }
+    return count;
+}
+
+/* Inventory enumerated USB interfaces only; never open or write to the modem. */
+static void report_usb_devices(void)
+{
+    int acm_ports = 0, usb_serial_ports = 0, cdc_wdm = 0;
+
+    for (int attempt = 0; attempt < 10; attempt++) {
+        acm_ports = count_named_devices("ttyACM");
+        usb_serial_ports = count_named_devices("ttyUSB");
+        cdc_wdm = count_named_devices("cdc-wdm");
+        if (acm_ports || usb_serial_ports || cdc_wdm) {
+            break;
+        }
+        sleep(1);
+    }
+
+    DIR *dir = opendir("/sys/bus/usb/devices");
+    if (dir) {
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != NULL) {
+            char path[320], vendor[32], product[32], cls[32];
+            if (entry->d_name[0] == '.' || !strchr(entry->d_name, '-')) {
+                continue;
+            }
+            char device[256];
+            snprintf(device, sizeof(device), "%s", entry->d_name);
+            char *interface = strchr(device, ':');
+            if (interface) {
+                *interface = '\0';
+            }
+            snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/idVendor", device);
+            if (read_text_file(path, vendor, sizeof(vendor)) < 0) {
+                continue;
+            }
+            snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/idProduct", device);
+            if (read_text_file(path, product, sizeof(product)) < 0) {
+                continue;
+            }
+            if (interface) {
+                snprintf(path, sizeof(path),
+                         "/sys/bus/usb/devices/%s/bInterfaceClass", entry->d_name);
+                if (read_text_file(path, cls, sizeof(cls)) == 0) {
+                    printf("[USB] interface=%s class=%s VID:PID=%s:%s\n",
+                           entry->d_name, cls, vendor, product);
+                }
+            } else {
+                snprintf(path, sizeof(path),
+                         "/sys/bus/usb/devices/%s/bDeviceClass", device);
+                if (read_text_file(path, cls, sizeof(cls)) < 0) {
+                    strcpy(cls, "unknown");
+                }
+                printf("[USB] device=%s class=%s VID:PID=%s:%s\n",
+                       entry->d_name, cls, vendor, product);
+            }
+        }
+        closedir(dir);
+    }
+
+    printf("[USB] enumeration %s; ttyACM ports=%d\n",
+           (acm_ports || usb_serial_ports || cdc_wdm) ? "complete" :
+           "no modem nodes seen (10 s timeout)", acm_ports);
+    printf("[USB] ttyUSB ports=%d cdc-wdm nodes=%d\n",
+           usb_serial_ports, cdc_wdm);
 }
 #endif
 
@@ -277,6 +372,8 @@ int main(int argc, char *argv[])
         }
         fclose(f);
     }
+
+    report_usb_devices();
 
     printf("\n[INIT] Starting interactive shell loop...\n");
     fflush(stdout);

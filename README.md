@@ -1,16 +1,16 @@
 # Linux SD card for Clarion QY7 and QY8 head units
 
 One card image boots Linux 6.6 to a BusyBox shell on the screen of both
-QY7 (SH-4A) and QY8652NB (ARM Cortex-A9) units. It is loaded from the
-update slot, so the unit must be in update mode (BMF = 0x5A).
+QY7 (SH-4A) and QY8652NB (ARM Cortex-A9) units. QY7 boots from its update
+slot; QY8 detects the card and enters update mode automatically (BMF = 0x5A).
 
 Everything runs from RAM. Nothing is written to NOR or NAND. The only writes
 go to the card itself: diagnostic marker sectors `0x800..0x805` (QY8) and
-`0x810..0x817` (QY7).
+`0x810..0x814` (QY7).
 
-Status:
-- **QY8652NB:** booted to the shell on a real car.
-- **QY7:** booted with display output and a BusyBox shell on a real `QY7201NE` unit (cold boot, 2026-12-16) and also tested in the emulator (`QY7221NL` and `QY7201NE` firmware) using [`leaf-hu-emulator`](https://github.com/alexpalyan/leaf-hu-emulator).
+Status: both platforms boot to a BusyBox shell on real hardware. QY8 also
+boots in the emulator and enters update mode automatically from the card.
+QY7 has been tested in the emulator with QY7221NL and QY7201NE firmware.
 
 ## Build
 
@@ -24,6 +24,18 @@ Output: `out/linux-card.img` (override with `OUT_DIR=/some/dir ./build.sh`).
 The script prints the SHA-256 of the image at the end. The QY7 loader leaves
 DU ESCR02 unchanged by default. Set `QY7_ESCR02_FIX=1` when building to write
 zero to ESCR02 during display initialization.
+
+For a reproducible build, set both timestamps explicitly. The default values
+come from the commit that last changed `kernel/files`:
+
+```bash
+SOURCE_DATE_EPOCH=1797447934 \
+KBUILD_BUILD_TIMESTAMP='Tue Dec 16 19:05:34 2026' \
+./build.sh
+```
+
+`SOURCE_DATE_EPOCH` controls generated file timestamps and FAT metadata;
+`KBUILD_BUILD_TIMESTAMP` controls the kernel build timestamp.
 
 ## Write to a card
 
@@ -42,14 +54,18 @@ mounts it normally. The loaders do not read it — it is there for files.
 | LBA | Content |
 |---|---|
 | `0x0` | MBR (one FAT32 partition) |
+| `0x1` | `CLARION ID` marker and matching partition map |
 | `0x800..0x805` | QY8 markers |
-| `0x810..0x817` | QY7 markers |
+| `0x810..0x814` | QY7 markers |
 | `0x1F000`, mirror `0x24000` | QY7 slot |
 | `0xA3000` | QY8 slot |
-| `0xA5800..` | FAT32 `HULINUX` |
+| `0xC1000` | QY8 BASS header |
+| `0xC3806..0xC3807` | QY8 MPUP headers |
+| `0xD9001..` | FAT32 `HULINUX` (256 MiB) |
 
-In the emulator the firmware loaders read only their slot (QY8 also reads
-LBA 1); they never touch the MBR or the FAT volume.
+QY8 checks the `CLARION ID` marker at LBA 1 and uses the system-card area
+before the FAT volume to select its update path. The reserved area is filled
+with `0xFF`; the FAT32 volume begins at LBA `0xD9001`.
 
 ## What you should see
 
@@ -103,6 +119,9 @@ send a photo.
 ...
 / #
 ```
+
+On QY8, `/init` also prints USB devices and interface classes with VID:PID,
+plus the number of `ttyACM`, `ttyUSB`, and `cdc-wdm` nodes it found.
 
 ### QY7 shell console
 

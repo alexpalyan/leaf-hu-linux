@@ -116,5 +116,28 @@
 			clock-names = "core";
 			status = "disabled";
 		};
+
+		/* QY8 EHCI and OHCI share the demultiplexed GIC SPI 44 line. */
+		usbphy: usb-phy@ffe70800 {
+			compatible = "clarion,qy8-usb-phy";
+			reg = <0xffe70800 0x100>;
+			status = "okay";
+		};
+
+		ehci: usb@ffe70000 {
+			compatible = "generic-ehci";
+			reg = <0xffe70000 0x400>;
+			interrupt-parent = <&gic>;
+			interrupts = <0 44 4>;
+			status = "okay";
+		};
+
+		ohci: usb@ffe70400 {
+			compatible = "generic-ohci";
+			reg = <0xffe70400 0x400>;
+			interrupt-parent = <&gic>;
+			interrupts = <0 44 4>;
+			status = "okay";
+		};
 	};
 };

@@ -22,8 +22,8 @@ fi
 KERNEL_VER="6.6.160"
 KERNEL_TAR="linux-${KERNEL_VER}.tar.xz"
 KERNEL_URL="https://cdn.kernel.org/pub/linux/kernel/v6.x/${KERNEL_TAR}"
-SOURCE_DATE_EPOCH="$(git -C "${TOP_DIR}" log -1 --format=%ct -- kernel/files)"
-KBUILD_BUILD_TIMESTAMP="$(TZ=UTC git -C "${TOP_DIR}" log -1 --format=%cd --date=format-local:'%a %b %d %H:%M:%S %Y' -- kernel/files)"
+SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "${TOP_DIR}" log -1 --format=%ct -- kernel/files)}"
+KBUILD_BUILD_TIMESTAMP="${KBUILD_BUILD_TIMESTAMP:-$(TZ=UTC git -C "${TOP_DIR}" log -1 --format=%cd --date=format-local:'%a %b %d %H:%M:%S %Y' -- kernel/files)}"
 
 echo "================================================================="
 echo " Building Clarion Unified Linux Kernel (Target: ${TARGET})"
@@ -93,6 +93,7 @@ apt-get install -y -qq --no-install-recommends \
 verify_config() {
     local fragment="$1"
     local config="$2"
+    local override_fragment="${3:-}"
     echo "[CONTAINER] Verifying config fragment merge: $(basename "${fragment}")..."
     local failed=0
     while IFS= read -r line || [ -n "$line" ]; do
@@ -103,6 +104,10 @@ verify_config() {
         if [[ "$line" =~ ^#.*is\ not\ set ]]; then
             # Check comment setting: "# CONFIG_FOO is not set"
             local var=$(echo "$line" | awk "{print \$2}")
+            if [ -n "${override_fragment}" ] && \
+               grep -qE "^(CONFIG_${var#CONFIG_}=|# ${var} is not set$)" "${override_fragment}"; then
+                continue
+            fi
             if grep -q "^${var}=" "${config}"; then
                 echo "ERROR: Config mismatch: expected ${line}, but found $(grep "^${var}=" "${config}")"
                 failed=1
@@ -278,7 +283,7 @@ build_qy8() {
     echo "CONFIG_INITRAMFS_COMPRESSION_GZIP=y" >> .config
     make olddefconfig
 
-    verify_config /src/configs/common.fragment .config
+    verify_config /src/configs/common.fragment .config /src/configs/qy8.fragment
     verify_config /src/configs/qy8.fragment .config
     cp .config /out/qy8-kernel/.config
 
