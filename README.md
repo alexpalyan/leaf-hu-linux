@@ -120,8 +120,7 @@ send a photo.
 / #
 ```
 
-On QY8, `/init` also prints USB devices and interface classes with VID:PID,
-plus the number of `ttyACM`, `ttyUSB`, and `cdc-wdm` nodes it found.
+USB devices are visible in `dmesg` and at `/sys/bus/usb/devices/*/idVendor` and `idProduct`.
 
 ### QY7 shell console
 
