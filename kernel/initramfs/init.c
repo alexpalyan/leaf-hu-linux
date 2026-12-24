@@ -141,20 +141,25 @@ static int read_qy7_dipsw(uint16_t *raw, uint8_t *val)
 
 static int screen_fd = -1;
 static int serial_fd = -1;
+static int report_fd = -1;
 
 static void dual_printf(const char *fmt, ...)
 {
-    va_list args, screen_args, serial_args;
+    va_list args, screen_args, report_args, serial_args;
     va_start(args, fmt);
     va_copy(screen_args, args);
+    va_copy(report_args, args);
     va_copy(serial_args, args);
     if (screen_fd >= 0)
         vdprintf(screen_fd, fmt, screen_args);
-    if (serial_fd >= 0)
+    if (report_fd >= 0)
+        vdprintf(report_fd, fmt, report_args);
+    else if (serial_fd >= 0)
         vdprintf(serial_fd, fmt, serial_args);
-    if (screen_fd < 0 && serial_fd < 0)
+    if (screen_fd < 0 && report_fd < 0 && serial_fd < 0)
         vprintf(fmt, args);
     va_end(serial_args);
+    va_end(report_args);
     va_end(screen_args);
     va_end(args);
 }
@@ -212,7 +217,7 @@ static int init_qy8_usb_phy(void)
                 status == (QY8_ST_ACT | QY8_ST_PLL) ? "ready" : "TIMEOUT");
     if (status != (QY8_ST_ACT | QY8_ST_PLL)) {
         munmap(map, 0x1000);
-        return -1;
+        return -2;
     }
 
     regs[QY8_USBPCTRL1 / 4] = QY8_PHY_ENB | QY8_PLL_ENB | QY8_PHY_RST;
@@ -274,22 +279,10 @@ static int count_usb_devices(void)
     return count;
 }
 
-static int kernel_has_usb_enumeration(void)
-{
-    char buf[65536];
-    int n = klogctl(3, buf, sizeof(buf) - 1);
-    if (n <= 0)
-        return 0;
-    buf[n] = '\0';
-    return strstr(buf, "new high-speed USB device") ||
-           strstr(buf, "new full-speed USB device") ||
-           strstr(buf, "new low-speed USB device");
-}
-
 static int wait_usb_devices(unsigned int seconds)
 {
     for (unsigned int elapsed = 0; elapsed <= seconds; elapsed++) {
-        if (count_usb_devices() > 0 && kernel_has_usb_enumeration()) {
+        if (count_usb_devices() > 0) {
             sleep(1);
             return 1;
         }
@@ -297,41 +290,6 @@ static int wait_usb_devices(unsigned int seconds)
             sleep(1);
     }
     return 0;
-}
-
-static int rebind_platform_driver(const char *driver)
-{
-    char dirpath[256], path[512], name[256];
-    snprintf(dirpath, sizeof(dirpath), "/sys/bus/platform/drivers/%s", driver);
-    DIR *dir = opendir(dirpath);
-    if (!dir)
-        return -1;
-    struct dirent *entry;
-    int rebound = 0;
-    while ((entry = readdir(dir))) {
-        if (entry->d_name[0] == '.' || !strcmp(entry->d_name, "bind") ||
-            !strcmp(entry->d_name, "unbind"))
-            continue;
-        snprintf(path, sizeof(path), "%s/unbind", dirpath);
-        int fd = open(path, O_WRONLY);
-        if (fd < 0)
-            continue;
-        snprintf(name, sizeof(name), "%s", entry->d_name);
-        if (write(fd, name, strlen(name)) == (ssize_t)strlen(name)) {
-            close(fd);
-            snprintf(path, sizeof(path), "%s/bind", dirpath);
-            fd = open(path, O_WRONLY);
-            if (fd >= 0) {
-                if (write(fd, name, strlen(name)) == (ssize_t)strlen(name))
-                    rebound++;
-                close(fd);
-            }
-        } else {
-            close(fd);
-        }
-    }
-    closedir(dir);
-    return rebound;
 }
 
 static int contains_case(const char *line, const char *needle)
@@ -545,21 +503,40 @@ static void print_usb_kernel_log(void)
 static void report_qy8_usb(void)
 {
     int found = wait_usb_devices(10);
-    int ehci = -1, ohci = -1;
-    if (!found) {
-        ehci = rebind_platform_driver("ehci-platform");
-        ohci = rebind_platform_driver("ohci-platform");
-        found = wait_usb_devices(10);
-    }
-    for (unsigned int settle = 0; settle < 5 && count_usb_devices() == 0; settle++)
-        sleep(1);
     print_usb_inventory(1);
     sleep(1);
     print_usb_inventory(0);
+    int downstream = count_usb_devices() > 0;
+    if (downstream)
+        found = 1;
     sleep(1);
     print_usb_kernel_log();
-    dual_printf("[USB] downstream=%s ehci-rebind=%d ohci-rebind=%d\n",
-                count_usb_devices() > 0 ? "yes" : "no", ehci, ohci);
+    dual_printf("[USB] downstream=%s wait=%s\n",
+                downstream ? "yes" : "no",
+                found ? "enumerated" : "timeout");
+}
+
+static void copy_report_to_serial(void)
+{
+    if (report_fd < 0 || serial_fd < 0)
+        return;
+    fsync(report_fd);
+    if (lseek(report_fd, 0, SEEK_SET) < 0)
+        return;
+    char buf[512];
+    ssize_t n;
+    while ((n = read(report_fd, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t written = write(serial_fd, buf + off, (size_t)(n - off));
+            if (written < 0) {
+                if (errno == EINTR)
+                    continue;
+                return;
+            }
+            off += written;
+        }
+    }
 }
 
 /* Read DIPSW via /dev/mem, 16-bit access only; -1 on failure */
@@ -682,6 +659,8 @@ int main(int argc, char *argv[])
 #elif defined(__arm__)
     screen_fd = open("/dev/tty0", O_WRONLY | O_NOCTTY | O_CLOEXEC);
     serial_fd = open("/dev/ttySC0", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+    report_fd = open("/tmp/usb-report.txt",
+                     O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (screen_fd >= 0)
         dprintf(screen_fd, "\033[2J\033[H");
 
@@ -695,15 +674,13 @@ int main(int argc, char *argv[])
     }
 
     init_qy8_usb_phy();
-    fflush(stdout);
-
-    /* Let the USB hub worker run after the shell is available, then report. */
-    pid_t usb_report_pid = fork();
-    if (usb_report_pid == 0) {
-        sleep(1);
-        report_qy8_usb();
-        _exit(0);
+    report_qy8_usb();
+    copy_report_to_serial();
+    if (report_fd >= 0) {
+        close(report_fd);
+        report_fd = -1;
     }
+    dprintf(screen_fd, "full log: /tmp/usb-report.txt\n");
 #endif
 
     /* Setup environment for BusyBox shell */
@@ -731,6 +708,19 @@ int main(int argc, char *argv[])
                         close(ctty);
                     }
                 }
+#elif defined(__arm__)
+                setsid();
+                int ctty = open("/dev/tty0", O_RDWR);
+                if (ctty < 0 || ioctl(ctty, TIOCSCTTY, 0) < 0) {
+                    if (ctty >= 0)
+                        close(ctty);
+                    exit(126);
+                }
+                dup2(ctty, STDIN_FILENO);
+                dup2(ctty, STDOUT_FILENO);
+                dup2(ctty, STDERR_FILENO);
+                if (ctty > STDERR_FILENO)
+                    close(ctty);
 #endif
                 char *shell_args[] = { "/bin/sh", NULL };
                 execv("/bin/sh", shell_args);
