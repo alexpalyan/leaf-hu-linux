@@ -52,9 +52,10 @@
 
 #define HPB_DMA_TCR_MAX		0x01000000
 #define HPB_DMAE_SDHI0_CH	21
-#define HPB_DMAE_SDHI0_PORT	0x0d0c
+#define HPB_DMAE_SDHI0_TX_PORT	0x000c
+#define HPB_DMAE_SDHI0_RX_PORT	0x0d00
 #define HPB_DMAE_SDHI0_ADDR	0xffe4c030
-#define HPB_DMAE_SDHI0_ASYNC_RESET	(BIT(1) | BIT(2) | BIT(3))
+#define HPB_DMAE_SDHI0_ASYNC_RESET	BIT(1)
 
 /* DCR values observed on the R8A7778 SDHI0 WinCE transfer path. */
 #define HPB_DMAE_DCR_SDHI_TX_SINGLE	0x00000121
@@ -137,7 +138,7 @@ static const struct hpb_dmae_request r8a7778_sdhi0_requests[] = {
 		.request_id = HPB_DMAE_SDHI_TX,
 		.dma_ch = HPB_DMAE_SDHI0_CH,
 		.addr = HPB_DMAE_SDHI0_ADDR,
-		.dptr = HPB_DMAE_SDHI0_PORT,
+		.dptr = HPB_DMAE_SDHI0_TX_PORT,
 		.async_reset = HPB_DMAE_SDHI0_ASYNC_RESET,
 		.async_mode_mask = BIT(1),
 		.dcr_single = HPB_DMAE_DCR_SDHI_TX_SINGLE,
@@ -147,9 +148,9 @@ static const struct hpb_dmae_request r8a7778_sdhi0_requests[] = {
 		.request_id = HPB_DMAE_SDHI_RX,
 		.dma_ch = HPB_DMAE_SDHI0_CH,
 		.addr = HPB_DMAE_SDHI0_ADDR,
-		.dptr = HPB_DMAE_SDHI0_PORT,
+		.dptr = HPB_DMAE_SDHI0_RX_PORT,
 		.async_reset = HPB_DMAE_SDHI0_ASYNC_RESET,
-		.async_mode_mask = BIT(2),
+		.async_mode_mask = BIT(1),
 		.dcr_single = HPB_DMAE_DCR_SDHI_RX_SINGLE,
 		.dcr_multi = HPB_DMAE_DCR_SDHI_RX_MULTI,
 	},
@@ -319,21 +320,19 @@ static int hpb_dmae_desc_setup(struct shdma_chan *schan,
 
 		chan->setup_first = false;
 		hpb_dmae_async_reset(hpbdev, chan->request->async_reset);
-		hpb_dmae_set_async_mode(hpbdev, chan->request->async_mode_mask,
-					(desc->hw.dcr ==
-					 HPB_DMAE_DCR_SDHI_TX_SINGLE ||
-					 desc->hw.dcr ==
-					 HPB_DMAE_DCR_SDHI_RX_SINGLE) ?
-					 chan->request->async_mode_mask : 0);
+		/* WinCE configures SDHI0's async transfer as MULTI (zero). */
+		hpb_dmae_set_async_mode(hpbdev, chan->request->async_mode_mask, 0);
 		chan->xmit_shift =
 			(desc->hw.dcr == HPB_DMAE_DCR_SDHI_TX_MULTI ||
 			 desc->hw.dcr == HPB_DMAE_DCR_SDHI_RX_MULTI) ? 2 : 1;
-		hpb_dmae_chan_write(chan, HPB_DMAE_DCR, desc->hw.dcr);
 		hpb_dmae_chan_write(chan, HPB_DMAE_DPTR, chan->request->dptr);
+		hpb_dmae_chan_write(chan, HPB_DMAE_DSTPR,
+				    HPB_DMAE_DSTPR_DMSTP);
 		hpb_dmae_chan_write(chan, HPB_DMAE_DSAR0, desc->hw.sar);
 		hpb_dmae_chan_write(chan, HPB_DMAE_DDAR0, desc->hw.dar);
 		hpb_dmae_chan_write(chan, HPB_DMAE_DTCR0,
 				    desc->hw.tcr >> chan->xmit_shift);
+		hpb_dmae_chan_write(chan, HPB_DMAE_DCR, desc->hw.dcr);
 	}
 
 	return 0;
@@ -347,6 +346,10 @@ static void hpb_dmae_start_xfer(struct shdma_chan *schan,
 	struct hpb_desc *desc = to_desc(sdesc);
 	unsigned long flags;
 
+	dev_dbg(schan->dev,
+		"start id=%d physical=ch%u DCR=%#x SAR=%pad DAR=%pad TCR=%u\n",
+		schan->id, chan->request->dma_ch, desc->hw.dcr,
+		&desc->hw.sar, &desc->hw.dar, desc->hw.tcr);
 	spin_lock_irqsave(&hpbdev->arb_lock, flags);
 	if (WARN_ON_ONCE((hpbdev->active_chan &&
 			  hpbdev->active_chan != chan) ||
@@ -363,14 +366,10 @@ static void hpb_dmae_start_xfer(struct shdma_chan *schan,
 
 	if (!desc->preloaded) {
 		hpb_dmae_async_reset(hpbdev, chan->request->async_reset);
-		hpb_dmae_set_async_mode(hpbdev, chan->request->async_mode_mask,
-					(desc->hw.dcr ==
-					 HPB_DMAE_DCR_SDHI_TX_SINGLE ||
-					 desc->hw.dcr ==
-					 HPB_DMAE_DCR_SDHI_RX_SINGLE) ?
-					 chan->request->async_mode_mask : 0);
-		hpb_dmae_chan_write(chan, HPB_DMAE_DCR, desc->hw.dcr);
+		hpb_dmae_set_async_mode(hpbdev, chan->request->async_mode_mask, 0);
 		hpb_dmae_chan_write(chan, HPB_DMAE_DPTR, chan->request->dptr);
+		hpb_dmae_chan_write(chan, HPB_DMAE_DSTPR,
+				    HPB_DMAE_DSTPR_DMSTP);
 		chan->xmit_shift =
 			(desc->hw.dcr == HPB_DMAE_DCR_SDHI_TX_MULTI ||
 			 desc->hw.dcr == HPB_DMAE_DCR_SDHI_RX_MULTI) ? 2 : 1;
@@ -378,6 +377,7 @@ static void hpb_dmae_start_xfer(struct shdma_chan *schan,
 		hpb_dmae_chan_write(chan, HPB_DMAE_DDAR0, desc->hw.dar);
 		hpb_dmae_chan_write(chan, HPB_DMAE_DTCR0,
 				    desc->hw.tcr >> chan->xmit_shift);
+		hpb_dmae_chan_write(chan, HPB_DMAE_DCR, desc->hw.dcr);
 	}
 	hpb_dmae_chan_write(chan, HPB_DMAE_DCMDR, HPB_DMAE_DCMDR_DMEN);
 }
@@ -447,6 +447,8 @@ static int hpb_dmae_set_slave(struct shdma_chan *schan, int request_id,
 	const struct hpb_dmae_request *request;
 
 	request = hpb_dmae_find_request(hpbdev, request_id);
+	dev_dbg(schan->dev, "set_slave id=%d request=%d try=%d addr=%pad\n",
+		schan->id, request_id, try, &slave_addr);
 	if (!request || request_id != schan->id)
 		return -ENODEV;
 
@@ -465,12 +467,17 @@ static int hpb_dmae_set_slave(struct shdma_chan *schan, int request_id,
 		int ret = shdma_request_irq(schan, hpbdev->irq, IRQF_SHARED,
 					    chan->dev_id);
 
-		if (ret < 0)
+		if (ret < 0) {
+			dev_dbg(schan->dev, "request=%d IRQ request failed: %d\n",
+				request_id, ret);
 			return ret;
+		}
 		chan->irq_requested = true;
 	}
 
 	hpb_dmae_irq_enable(hpbdev, request->dma_ch);
+	dev_dbg(schan->dev, "request=%d mapped to physical ch%u\n",
+		request_id, request->dma_ch);
 	return 0;
 }
 
@@ -514,21 +521,31 @@ hpb_dmae_prep_slave_sg(struct dma_chan *dma_chan, struct scatterlist *sgl,
 	unsigned int i;
 	struct dma_async_tx_descriptor *desc;
 
-	if (direction != DMA_MEM_TO_DEV && direction != DMA_DEV_TO_MEM)
+	dev_dbg(chan->shdma_chan.dev, "prep id=%d direction=%d sg=%u\n",
+		chan->shdma_chan.id, direction, sg_len);
+	if (direction != DMA_MEM_TO_DEV && direction != DMA_DEV_TO_MEM) {
+		dev_dbg(chan->shdma_chan.dev, "prep rejected unsupported direction\n");
 		return NULL;
+	}
 	if ((chan->shdma_chan.id == HPB_DMAE_SDHI_TX &&
 	     direction != DMA_MEM_TO_DEV) ||
 	    (chan->shdma_chan.id == HPB_DMAE_SDHI_RX &&
-	     direction != DMA_DEV_TO_MEM))
+	     direction != DMA_DEV_TO_MEM)) {
+		dev_dbg(chan->shdma_chan.dev, "prep rejected channel direction mismatch\n");
 		return NULL;
+	}
 
 	for_each_sg(sgl, sg, sg_len, i)
 		total_len += sg_dma_len(sg);
-	if (!total_len || total_len % 512)
-		return NULL;
+	WARN_ON_ONCE(!total_len || total_len % 512);
 
 	spin_lock_irqsave(&hpbdev->arb_lock, irq_flags);
 	if (hpbdev->reserved_chan || hpbdev->active_chan) {
+		dev_dbg(chan->shdma_chan.dev,
+			"prep rejected reserved=%d active=%d DMSTS=%#x\n",
+			hpbdev->reserved_chan ? hpbdev->reserved_chan->shdma_chan.id : -1,
+			hpbdev->active_chan ? hpbdev->active_chan->shdma_chan.id : -1,
+			hpb_dmae_chan_read(chan, HPB_DMAE_DSTSR));
 		spin_unlock_irqrestore(&hpbdev->arb_lock, irq_flags);
 		dev_err_ratelimited(chan->shdma_chan.dev,
 			"SDHI0 physical channel %u is busy; rejecting request\n",
@@ -538,19 +555,31 @@ hpb_dmae_prep_slave_sg(struct dma_chan *dma_chan, struct scatterlist *sgl,
 
 	hpbdev->reserved_chan = chan;
 	chan->setup_first = true;
-	chan->transfer_dcr = total_len == 512 ?
-		chan->request->dcr_single : chan->request->dcr_multi;
+	/* The SDHI client sends only 512-byte block requests to this provider. */
+	chan->transfer_dcr = total_len > 512 ?
+		chan->request->dcr_multi : chan->request->dcr_single;
+	dev_dbg(chan->shdma_chan.dev,
+		"prep accepted id=%d direction=%d bytes=%zu physical=ch%u DCR=%#x DMSTS=%#x\n",
+		chan->shdma_chan.id, direction, total_len,
+		chan->request->dma_ch, chan->transfer_dcr,
+		hpb_dmae_chan_read(chan, HPB_DMAE_DSTSR));
 	spin_unlock_irqrestore(&hpbdev->arb_lock, irq_flags);
 
 	desc = hpbdev->prep_slave_sg(dma_chan, sgl, sg_len, direction,
 				     flags, context);
 	if (!desc) {
+		dev_dbg(chan->shdma_chan.dev,
+			"prep shdma returned NULL id=%d direction=%d bytes=%zu\n",
+			chan->shdma_chan.id, direction, total_len);
 		spin_lock_irqsave(&hpbdev->arb_lock, irq_flags);
 		chan->setup_first = false;
 		if (hpbdev->reserved_chan == chan &&
 		    hpbdev->active_chan != chan)
 			hpbdev->reserved_chan = NULL;
 		spin_unlock_irqrestore(&hpbdev->arb_lock, irq_flags);
+	} else {
+		dev_dbg(chan->shdma_chan.dev, "prep descriptor accepted id=%d\n",
+			chan->shdma_chan.id);
 	}
 
 	return desc;
@@ -590,40 +619,46 @@ static int hpb_dmae_probe(struct platform_device *pdev)
 	const struct hpb_dmae_of_data *of_data;
 	struct hpb_dmae_device *hpbdev;
 	struct dma_device *dma_dev;
-	struct resource *res;
 	unsigned int i;
 	int ret;
 
+	dev_info(&pdev->dev, "probe started\n");
 	of_data = device_get_match_data(&pdev->dev);
 	if (!of_data || !of_data->num_channels)
-		return -ENODEV;
+		return dev_err_probe(&pdev->dev, -ENODEV,
+				     "missing HPB device data\n");
 
 	hpbdev = devm_kzalloc(&pdev->dev, sizeof(*hpbdev), GFP_KERNEL);
 	if (!hpbdev)
-		return -ENOMEM;
+		return dev_err_probe(&pdev->dev, -ENOMEM,
+				     "cannot allocate HPB device\n");
 
 	hpbdev->of_data = of_data;
 	hpbdev->chan_reg = devm_platform_ioremap_resource_byname(pdev,
 								 "channels");
 	if (IS_ERR(hpbdev->chan_reg))
-		return PTR_ERR(hpbdev->chan_reg);
+		return dev_err_probe(&pdev->dev, PTR_ERR(hpbdev->chan_reg),
+				     "cannot map channels resource\n");
 	hpbdev->comm_reg = devm_platform_ioremap_resource_byname(pdev,
 								 "common");
 	if (IS_ERR(hpbdev->comm_reg))
-		return PTR_ERR(hpbdev->comm_reg);
+		return dev_err_probe(&pdev->dev, PTR_ERR(hpbdev->comm_reg),
+				     "cannot map common resource\n");
 	hpbdev->reset_reg = devm_platform_ioremap_resource_byname(pdev,
 								 "async-reset");
 	if (IS_ERR(hpbdev->reset_reg))
-		return PTR_ERR(hpbdev->reset_reg);
+		return dev_err_probe(&pdev->dev, PTR_ERR(hpbdev->reset_reg),
+				     "cannot map async-reset resource\n");
 	hpbdev->mode_reg = devm_platform_ioremap_resource_byname(pdev,
 								 "async-mode");
 	if (IS_ERR(hpbdev->mode_reg))
-		return PTR_ERR(hpbdev->mode_reg);
+		return dev_err_probe(&pdev->dev, PTR_ERR(hpbdev->mode_reg),
+				     "cannot map async-mode resource\n");
 
-	res = platform_get_resource(pdev, IORESOURCE_IRQ, 0);
-	if (!res)
-		return -ENODEV;
-	hpbdev->irq = res->start;
+	hpbdev->irq = platform_get_irq(pdev, 0);
+	if (hpbdev->irq < 0)
+		return dev_err_probe(&pdev->dev, hpbdev->irq,
+				     "cannot get channel IRQ\n");
 
 	spin_lock_init(&hpbdev->reg_lock);
 	spin_lock_init(&hpbdev->arb_lock);
@@ -685,6 +720,7 @@ static int hpb_dmae_probe(struct platform_device *pdev)
 	return 0;
 
 err_channels:
+	dev_err_probe(&pdev->dev, ret, "cannot register HPB DMA channels\n");
 	shdma_cleanup(&hpbdev->shdma_dev);
 err_pm:
 	pm_runtime_disable(&pdev->dev);

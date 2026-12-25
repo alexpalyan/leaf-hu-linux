@@ -1,6 +1,6 @@
 --- a/drivers/dma/sh/Kconfig
 +++ b/drivers/dma/sh/Kconfig
-@@ -28,0 +29,10 @@
+@@ -27,0 +28,10 @@
 +config RCAR_HPB_DMAE
 +	tristate "Renesas R-Car HPB-DMAC"
 +	depends on ARCH_RENESAS || COMPILE_TEST
