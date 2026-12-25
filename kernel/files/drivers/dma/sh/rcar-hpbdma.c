@@ -7,7 +7,7 @@
  *
  * Copyright (C) 2011-2013 Renesas Electronics Corporation
  * Copyright (C) 2013 Cogent Embedded, Inc.
- * Copyright (C) 2026 OpenAI
+ * Copyright (C) 2026 Oleksandr Palian
  */
 
 #include <linux/dmaengine.h>
@@ -93,6 +93,7 @@ struct hpb_dmae_chan {
 	dma_addr_t slave_addr;
 	u32 transfer_dcr;
 	int xmit_shift;
+	bool irq_completed;
 	bool irq_requested;
 	bool setup_first;
 	char dev_id[16];
@@ -272,6 +273,7 @@ static void hpb_dmae_halt(struct shdma_chan *schan)
 				    HPB_DMAE_DSTPR_DMSTP);
 		hpbdev->active_chan = NULL;
 	}
+	chan->irq_completed = false;
 	if (hpbdev->reserved_chan == chan)
 		hpbdev->reserved_chan = NULL;
 	spin_unlock_irqrestore(&hpbdev->arb_lock, flags);
@@ -361,6 +363,7 @@ static void hpb_dmae_start_xfer(struct shdma_chan *schan,
 			chan->request->dma_ch);
 		return;
 	}
+	chan->irq_completed = false;
 	hpbdev->active_chan = chan;
 	spin_unlock_irqrestore(&hpbdev->arb_lock, flags);
 
@@ -388,29 +391,23 @@ static bool hpb_dmae_desc_completed(struct shdma_chan *schan,
 	struct hpb_dmae_chan *chan = to_chan(schan);
 	struct hpb_dmae_device *hpbdev = to_dev(schan);
 	unsigned long flags;
-	bool active;
+	bool completed;
 
 	spin_lock_irqsave(&hpbdev->arb_lock, flags);
-	active = hpbdev->active_chan == chan;
-	spin_unlock_irqrestore(&hpbdev->arb_lock, flags);
-	if (!active)
-		return false;
-
-	if (!hpb_dmae_irq_status(hpbdev, chan->request->dma_ch))
-		return false;
-
-	hpb_dmae_irq_clear(hpbdev, chan->request->dma_ch);
-	if (sdesc->chunks == 1 && list_is_last(&sdesc->node,
-						      &schan->ld_queue)) {
-		spin_lock_irqsave(&hpbdev->arb_lock, flags);
-		if (hpbdev->active_chan == chan)
-			hpbdev->active_chan = NULL;
-		if (hpbdev->reserved_chan == chan)
-			hpbdev->reserved_chan = NULL;
-		spin_unlock_irqrestore(&hpbdev->arb_lock, flags);
+	completed = hpbdev->active_chan == chan && chan->irq_completed;
+	if (completed) {
+		chan->irq_completed = false;
+		if (sdesc->chunks == 1 && list_is_last(&sdesc->node,
+							      &schan->ld_queue)) {
+			if (hpbdev->active_chan == chan)
+				hpbdev->active_chan = NULL;
+			if (hpbdev->reserved_chan == chan)
+				hpbdev->reserved_chan = NULL;
+		}
 	}
+	spin_unlock_irqrestore(&hpbdev->arb_lock, flags);
 
-	return true;
+	return completed;
 }
 
 static bool hpb_dmae_chan_irq(struct shdma_chan *schan, int irq)
@@ -418,15 +415,20 @@ static bool hpb_dmae_chan_irq(struct shdma_chan *schan, int irq)
 	struct hpb_dmae_chan *chan = to_chan(schan);
 	struct hpb_dmae_device *hpbdev = to_dev(schan);
 	unsigned long flags;
-	bool active;
+	bool completed = false;
 
 	(void)irq;
 
 	spin_lock_irqsave(&hpbdev->arb_lock, flags);
-	active = hpbdev->active_chan == chan;
+	if (hpbdev->active_chan == chan &&
+	    hpb_dmae_irq_status(hpbdev, chan->request->dma_ch)) {
+		hpb_dmae_irq_clear(hpbdev, chan->request->dma_ch);
+		chan->irq_completed = true;
+		completed = true;
+	}
 	spin_unlock_irqrestore(&hpbdev->arb_lock, flags);
 
-	return active && hpb_dmae_irq_status(hpbdev, chan->request->dma_ch);
+	return completed;
 }
 
 static size_t hpb_dmae_get_partial(struct shdma_chan *schan,
@@ -554,6 +556,7 @@ hpb_dmae_prep_slave_sg(struct dma_chan *dma_chan, struct scatterlist *sgl,
 	}
 
 	hpbdev->reserved_chan = chan;
+	chan->irq_completed = false;
 	chan->setup_first = true;
 	/* The SDHI client sends only 512-byte block requests to this provider. */
 	chan->transfer_dcr = total_len > 512 ?
