@@ -122,6 +122,172 @@ static int read_qy7_dipsw(uint16_t *raw, uint8_t *val)
 
 #elif defined(__arm__)
 
+#define QY8_NOR_BASE          0x00000000u
+#define QY8_NOR_SECTOR_OFF    0x00100000u
+#define QY8_NOR_SECTOR_SIZE   0x00020000u
+#define QY8_NOR_VEUP_BYTES    0x00000102u
+#define QY8_NOR_BMF_OFF       0x00000010u
+#define QY8_NOR_UNLOCK0       0x0000aaaau
+#define QY8_NOR_UNLOCK1       0x00005554u
+#define QY8_NOR_ID_MANUF      0x0089u
+#define QY8_NOR_ID_DEVICE     0x227eu
+#define QY8_WDT_BASE          0xffcc0000u
+
+static volatile sig_atomic_t power_action;
+static void dual_printf(const char *fmt, ...);
+
+static void qy8_nor_unlock(volatile uint16_t *nor)
+{
+    nor[QY8_NOR_UNLOCK0 / 2] = 0x00aa;
+    nor[QY8_NOR_UNLOCK1 / 2] = 0x0055;
+}
+
+static int qy8_clear_bmf(void)
+{
+    int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
+    if (fd < 0) {
+        dual_printf("[shutdown] /dev/mem open failed: %d\n", errno);
+        return -1;
+    }
+
+    volatile uint16_t *nor = mmap(NULL, QY8_NOR_SECTOR_SIZE,
+                                  PROT_READ | PROT_WRITE, MAP_SHARED,
+                                  fd, QY8_NOR_BASE + QY8_NOR_SECTOR_OFF);
+    close(fd);
+    if (nor == MAP_FAILED) {
+        dual_printf("[shutdown] NOR mmap failed: %d\n", errno);
+        return -1;
+    }
+
+    /*
+     * QY8's monitor NCG2K2_FlashRom uses AMD unlock addresses 0xAAAA/0x5554
+     * and autoselect 0x90; see nissan-can-explore/docs/04-journal.md,
+     * 2026-09-23 "Записувана флеш у QEMU" and the pflash trace for T338-14.
+     */
+    nor[0] = 0x00f0;
+    qy8_nor_unlock(nor);
+    nor[QY8_NOR_UNLOCK0 / 2] = 0x0090;
+    uint16_t manuf = nor[0];
+    uint16_t device = nor[1];
+    nor[0] = 0x00f0;
+    if (manuf != QY8_NOR_ID_MANUF || device != QY8_NOR_ID_DEVICE) {
+        dual_printf("[shutdown] CFI ID mismatch: %04x:%04x\n", manuf, device);
+        munmap((void *)nor, QY8_NOR_SECTOR_SIZE);
+        return -1;
+    }
+
+    uint16_t bmf = nor[QY8_NOR_BMF_OFF / 2];
+    if (bmf != 0x005a) {
+        dual_printf("[shutdown] BMF guard failed: %04x (expected 005a)\n", bmf);
+        munmap((void *)nor, QY8_NOR_SECTOR_SIZE);
+        return -1;
+    }
+
+    /*
+     * The same monitor's bmcr calls sector erase at 0x100000 and verifies
+     * erased data; it does not rewrite VEUP or its checksum. Keep this guard
+     * so erase cannot discard any other contents in the 128-KiB sector.
+     */
+    for (unsigned int i = QY8_NOR_VEUP_BYTES / 2;
+         i < QY8_NOR_SECTOR_SIZE / 2; i++) {
+        if (nor[i] != 0xffff) {
+            dual_printf("[shutdown] NOR guard failed at %08x: %04x\n",
+                        QY8_NOR_SECTOR_OFF + i * 2, nor[i]);
+            munmap((void *)nor, QY8_NOR_SECTOR_SIZE);
+            return -1;
+        }
+    }
+
+    dual_printf("[shutdown] CFI %04x:%04x, BMF=%04x; erasing VEUP sector\n",
+                manuf, device, bmf);
+    /* Exact bmcr sequence: AA/55/80, AA/55, then 0x30 at 0x100000. */
+    qy8_nor_unlock(nor);
+    nor[QY8_NOR_UNLOCK0 / 2] = 0x0080;
+    qy8_nor_unlock(nor);
+    nor[0] = 0x0030;
+
+    int erased = 0;
+    for (unsigned int i = 0; i < 1000000; i++) {
+        uint16_t first = nor[0];
+        uint16_t second = nor[0];
+        if (first & 0x0020) { /* DQ5: confirm timeout/error with one more read. */
+            uint16_t third = nor[0];
+            if ((second ^ third) & 0x0040) {
+                dual_printf("[shutdown] NOR erase DQ5 error\n");
+                break;
+            }
+        }
+        if (!((first ^ second) & 0x0040) && (second & 0x0080)) {
+            erased = 1;
+            break;
+        }
+        usleep(1);
+    }
+    nor[0] = 0x00f0;
+    if (!erased) {
+        dual_printf("[shutdown] NOR erase timed out; no BMF restore\n");
+        munmap((void *)nor, QY8_NOR_SECTOR_SIZE);
+        return -1;
+    }
+
+    /* bmcr leaves the whole VEUP sector erased; do not restore stale checksum. */
+    uint16_t after = nor[QY8_NOR_BMF_OFF / 2];
+    dual_printf("[shutdown] BMF after erase: %04x\n", after);
+    int sector_erased = after == 0xffff;
+    for (unsigned int i = 0; sector_erased && i < QY8_NOR_SECTOR_SIZE / 2; i++)
+        sector_erased = nor[i] == 0xffff;
+    if (!sector_erased)
+        dual_printf("[shutdown] VEUP erase verification failed\n");
+    munmap((void *)nor, QY8_NOR_SECTOR_SIZE);
+    return sector_erased ? 0 : -1;
+}
+
+static void handle_power_action(void)
+{
+    sig_atomic_t action = power_action;
+    if (!action)
+        return;
+    power_action = 0;
+
+    dual_printf("[shutdown] requested (signal %d); syncing\n", (int)action);
+    sync();
+    if (qy8_clear_bmf() < 0) {
+        dual_printf("[shutdown] NOR guard or erase failed; watchdog not armed\n");
+        return;
+    }
+
+    dual_printf("[shutdown] BMF cleared; remove the card now\n");
+    int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
+    if (fd < 0) {
+        dual_printf("[shutdown] /dev/mem open for WDT failed: %d\n", errno);
+        return;
+    }
+    volatile uint32_t *wdt = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE,
+                                  MAP_SHARED, fd, QY8_WDT_BASE);
+    close(fd);
+    if (wdt == MAP_FAILED) {
+        dual_printf("[shutdown] WDT mmap failed: %d\n", errno);
+        return;
+    }
+    /*
+     * QY8652NB Software Update (T269): WTCNT=1,250,000 with key 0x5A,
+     * RSTCR=0x550F4240, then WTCSR=0xA50000C0; source disassembly and trace
+     * are documented in nissan-can-explore/docs/143-qy8-software-update-reboot.md.
+     */
+    wdt[0] = 0x5a1312d0;
+    wdt[2] = 0x550f4240;
+    wdt[1] = 0xa50000c0;
+    munmap((void *)wdt, 0x1000);
+    for (;;)
+        pause();
+}
+
+static void init_signal_handler(int signo)
+{
+    if (signo == SIGUSR1)
+        power_action = signo;
+}
+
 #define QY8_USBPHY_BASE 0xFFE70800u
 #define QY8_USBPHY_MAP_BASE 0xFFE70000u
 #define QY8_USBPCTRL0   0x00u
@@ -768,6 +934,12 @@ int main(int argc, char *argv[])
     init_mark("init: banner written to ttySC0\n");
 
 #elif defined(__arm__)
+    struct sigaction shutdown_sa;
+    memset(&shutdown_sa, 0, sizeof(shutdown_sa));
+    shutdown_sa.sa_handler = init_signal_handler;
+    sigemptyset(&shutdown_sa.sa_mask);
+    sigaction(SIGUSR1, &shutdown_sa, NULL);
+
     screen_fd = open("/dev/tty0", O_WRONLY | O_NOCTTY | O_CLOEXEC);
     serial_fd = open("/dev/ttySC0", O_WRONLY | O_NOCTTY | O_CLOEXEC);
     report_fd = open("/tmp/usb-report.txt",
@@ -787,12 +959,15 @@ int main(int argc, char *argv[])
 
     /* Setup environment for BusyBox shell */
     setenv("HOME", "/", 1);
+    setenv("PATH", "/sbin:/bin", 1);
     setenv("TERM", "linux", 1);
     setenv("PS1", "/ # ", 1);
 
     /* Infinite shell respawn loop on the selected console. */
     while (1) {
 #if defined(__sh__)
+        handle_power_action();
+#elif defined(__arm__)
         handle_power_action();
 #endif
         if (access("/bin/sh", X_OK) == 0) {
@@ -835,6 +1010,8 @@ int main(int argc, char *argv[])
                     waited = waitpid(pid, &status, 0);
                     if (waited < 0 && errno == EINTR) {
 #if defined(__sh__)
+                        handle_power_action();
+#elif defined(__arm__)
                         handle_power_action();
 #endif
                     }
