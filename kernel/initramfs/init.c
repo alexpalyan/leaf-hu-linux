@@ -134,6 +134,14 @@ static int read_qy7_dipsw(uint16_t *raw, uint8_t *val)
 #define QY8_NOR_ID_DEVICE     0x227eu
 #define QY8_WDT_BASE          0xffcc0000u
 
+enum qy8_nor_clear_result {
+    QY8_NOR_CLEAR_OK,
+    QY8_NOR_CLEAR_NOT_WRITTEN,
+    QY8_NOR_CLEAR_ERASE_FAILED,
+    QY8_NOR_CLEAR_SECTOR_ERASED,
+    QY8_NOR_CLEAR_VERIFY_FAILED,
+};
+
 static volatile sig_atomic_t power_action;
 static void dual_printf(const char *fmt, ...);
 
@@ -143,12 +151,18 @@ static void qy8_nor_unlock(volatile uint16_t *flash)
     flash[QY8_NOR_UNLOCK1 / 2] = 0x0055;
 }
 
-static int qy8_clear_bmf(void)
+static void qy8_nor_write_buffer_abort_reset(volatile uint16_t *flash)
+{
+    qy8_nor_unlock(flash);
+    flash[QY8_NOR_UNLOCK0 / 2] = 0x00f0;
+}
+
+static enum qy8_nor_clear_result qy8_clear_bmf(void)
 {
     int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
     if (fd < 0) {
         dual_printf("[shutdown] /dev/mem open failed: %d\n", errno);
-        return -1;
+        return QY8_NOR_CLEAR_NOT_WRITTEN;
     }
 
     const size_t flash_map_size = QY8_NOR_SECTOR_OFF + QY8_NOR_SECTOR_SIZE;
@@ -158,7 +172,7 @@ static int qy8_clear_bmf(void)
     close(fd);
     if (flash == MAP_FAILED) {
         dual_printf("[shutdown] NOR mmap failed: %d\n", errno);
-        return -1;
+        return QY8_NOR_CLEAR_NOT_WRITTEN;
     }
     volatile uint16_t *nor = flash + QY8_NOR_SECTOR_OFF / 2;
 
@@ -175,14 +189,14 @@ static int qy8_clear_bmf(void)
     if (manuf != QY8_NOR_ID_MANUF || device != QY8_NOR_ID_DEVICE) {
         dual_printf("[shutdown] CFI ID mismatch: %04x:%04x\n", manuf, device);
         munmap((void *)flash, flash_map_size);
-        return -1;
+        return QY8_NOR_CLEAR_NOT_WRITTEN;
     }
 
     uint16_t bmf = nor[QY8_NOR_BMF_OFF / 2];
     if (bmf != 0x005a) {
         dual_printf("[shutdown] BMF guard failed: %04x (expected 005a)\n", bmf);
         munmap((void *)flash, flash_map_size);
-        return -1;
+        return QY8_NOR_CLEAR_NOT_WRITTEN;
     }
 
     uint32_t checksum = 0;
@@ -194,7 +208,7 @@ static int qy8_clear_bmf(void)
         dual_printf("[shutdown] VEUP checksum guard failed: %04x != %04x\n",
                     stored_checksum, (unsigned int)checksum);
         munmap((void *)flash, flash_map_size);
-        return -1;
+        return QY8_NOR_CLEAR_NOT_WRITTEN;
     }
 
     /* The traced Exit Update path only carries VEUP plus its 16-bit sum. */
@@ -204,7 +218,7 @@ static int qy8_clear_bmf(void)
             dual_printf("[shutdown] NOR guard failed at %08x: %04x\n",
                         QY8_NOR_SECTOR_OFF + i * 2, nor[i]);
             munmap((void *)flash, flash_map_size);
-            return -1;
+            return QY8_NOR_CLEAR_NOT_WRITTEN;
         }
     }
 
@@ -250,7 +264,7 @@ static int qy8_clear_bmf(void)
     if (!erased) {
         dual_printf("[shutdown] NOR erase timed out; no BMF restore\n");
         munmap((void *)flash, flash_map_size);
-        return -1;
+        return QY8_NOR_CLEAR_ERASE_FAILED;
     }
 
     int sector_erased = 1;
@@ -259,7 +273,7 @@ static int qy8_clear_bmf(void)
     if (!sector_erased) {
         dual_printf("[shutdown] VEUP erase verification failed\n");
         munmap((void *)flash, flash_map_size);
-        return -1;
+        return QY8_NOR_CLEAR_ERASE_FAILED;
     }
 
     /* Traced CApi write-buffer command: 25, 01FF, 512 words, 29. */
@@ -289,12 +303,13 @@ static int qy8_clear_bmf(void)
         }
         usleep(1);
     }
-    flash[0] = 0x00f0;
     if (!programmed) {
-        dual_printf("[shutdown] NOR program timed out\n");
+        qy8_nor_write_buffer_abort_reset(flash);
+        dual_printf("[shutdown] NOR write-buffer abort reset sent\n");
         munmap((void *)flash, flash_map_size);
-        return -1;
+        return QY8_NOR_CLEAR_SECTOR_ERASED;
     }
+    flash[0] = 0x00f0;
 
     uint32_t verify_sum = 0;
     for (unsigned int i = 0; i < 0x100; i++)
@@ -310,7 +325,7 @@ static int qy8_clear_bmf(void)
                 nor[QY8_NOR_BMF_OFF / 2], nor[0x100 / 2],
                 valid ? "ok" : "failed");
     munmap((void *)flash, flash_map_size);
-    return valid ? 0 : -1;
+    return valid ? QY8_NOR_CLEAR_OK : QY8_NOR_CLEAR_VERIFY_FAILED;
 }
 
 static void handle_power_action(void)
@@ -322,8 +337,21 @@ static void handle_power_action(void)
 
     dual_printf("[shutdown] requested (signal %d); syncing\n", (int)action);
     sync();
-    if (qy8_clear_bmf() < 0) {
-        dual_printf("[shutdown] NOR guard or erase failed; watchdog not armed\n");
+    enum qy8_nor_clear_result clear_result = qy8_clear_bmf();
+    if (clear_result == QY8_NOR_CLEAR_NOT_WRITTEN) {
+        dual_printf("[shutdown] nothing written; NOR guard failed; watchdog not armed\n");
+        return;
+    }
+    if (clear_result == QY8_NOR_CLEAR_ERASE_FAILED) {
+        dual_printf("[shutdown] erase failed; NOR state uncertain; watchdog not armed\n");
+        return;
+    }
+    if (clear_result == QY8_NOR_CLEAR_SECTOR_ERASED) {
+        dual_printf("[shutdown] sector erased, VEUP block not programmed; watchdog not armed\n");
+        return;
+    }
+    if (clear_result == QY8_NOR_CLEAR_VERIFY_FAILED) {
+        dual_printf("[shutdown] VEUP was programmed; verification mismatch; watchdog not armed\n");
         return;
     }
 

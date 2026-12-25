@@ -62,9 +62,9 @@ CONFIG_MMC_TMIO_CORE=y
 # Fixed 3.3 V SD card supply for MMC OCR detection.
 CONFIG_REGULATOR=y
 CONFIG_REGULATOR_FIXED_VOLTAGE=y
-# Allows deferred-probe diagnostics for a failed SDHI supplier bind.
+# Temporary for SDHI bring-up: enables dynamic driver diagnostics.
 CONFIG_DYNAMIC_DEBUG=y
-# Exposes deferred-probe diagnostics for QY8 SDHI bring-up.
+# Temporary for SDHI bring-up: exposes devices_deferred in debugfs.
 CONFIG_DEBUG_FS=y
 # FAT32/VFAT filesystem and ASCII-compatible FAT filename code pages.
 CONFIG_FAT_FS=y
