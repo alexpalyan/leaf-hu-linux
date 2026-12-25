@@ -126,9 +126,10 @@ static int read_qy7_dipsw(uint16_t *raw, uint8_t *val)
 #define QY8_NOR_SECTOR_OFF    0x00100000u
 #define QY8_NOR_SECTOR_SIZE   0x00020000u
 #define QY8_NOR_VEUP_BYTES    0x00000102u
+#define QY8_NOR_WRITE_BYTES   0x00000400u
 #define QY8_NOR_BMF_OFF       0x00000010u
-#define QY8_NOR_UNLOCK0       0x0000aaaau
-#define QY8_NOR_UNLOCK1       0x00005554u
+#define QY8_NOR_UNLOCK0       0x00000aaau
+#define QY8_NOR_UNLOCK1       0x00000554u
 #define QY8_NOR_ID_MANUF      0x0089u
 #define QY8_NOR_ID_DEVICE     0x227eu
 #define QY8_WDT_BASE          0xffcc0000u
@@ -136,10 +137,10 @@ static int read_qy7_dipsw(uint16_t *raw, uint8_t *val)
 static volatile sig_atomic_t power_action;
 static void dual_printf(const char *fmt, ...);
 
-static void qy8_nor_unlock(volatile uint16_t *nor)
+static void qy8_nor_unlock(volatile uint16_t *flash)
 {
-    nor[QY8_NOR_UNLOCK0 / 2] = 0x00aa;
-    nor[QY8_NOR_UNLOCK1 / 2] = 0x0055;
+    flash[QY8_NOR_UNLOCK0 / 2] = 0x00aa;
+    flash[QY8_NOR_UNLOCK1 / 2] = 0x0055;
 }
 
 static int qy8_clear_bmf(void)
@@ -150,60 +151,82 @@ static int qy8_clear_bmf(void)
         return -1;
     }
 
-    volatile uint16_t *nor = mmap(NULL, QY8_NOR_SECTOR_SIZE,
+    const size_t flash_map_size = QY8_NOR_SECTOR_OFF + QY8_NOR_SECTOR_SIZE;
+    volatile uint16_t *flash = mmap(NULL, flash_map_size,
                                   PROT_READ | PROT_WRITE, MAP_SHARED,
-                                  fd, QY8_NOR_BASE + QY8_NOR_SECTOR_OFF);
+                                  fd, QY8_NOR_BASE);
     close(fd);
-    if (nor == MAP_FAILED) {
+    if (flash == MAP_FAILED) {
         dual_printf("[shutdown] NOR mmap failed: %d\n", errno);
         return -1;
     }
+    volatile uint16_t *nor = flash + QY8_NOR_SECTOR_OFF / 2;
 
     /*
-     * QY8's monitor NCG2K2_FlashRom uses AMD unlock addresses 0xAAAA/0x5554
-     * and autoselect 0x90; see nissan-can-explore/docs/04-journal.md,
-     * 2026-09-23 "Записувана флеш у QEMU" and the pflash trace for T338-14.
+     * The QY8 LeafSDTools Exit Update Mode trace uses AMD autoselect with
+     * AA@0x0AAA, 55@0x0554, 90@0x0AAA, then F0 to return to array mode.
      */
-    nor[0] = 0x00f0;
-    qy8_nor_unlock(nor);
-    nor[QY8_NOR_UNLOCK0 / 2] = 0x0090;
-    uint16_t manuf = nor[0];
-    uint16_t device = nor[1];
-    nor[0] = 0x00f0;
+    flash[0] = 0x00f0;
+    qy8_nor_unlock(flash);
+    flash[QY8_NOR_UNLOCK0 / 2] = 0x0090;
+    uint16_t manuf = flash[0];
+    uint16_t device = flash[1];
+    flash[0] = 0x00f0;
     if (manuf != QY8_NOR_ID_MANUF || device != QY8_NOR_ID_DEVICE) {
         dual_printf("[shutdown] CFI ID mismatch: %04x:%04x\n", manuf, device);
-        munmap((void *)nor, QY8_NOR_SECTOR_SIZE);
+        munmap((void *)flash, flash_map_size);
         return -1;
     }
 
     uint16_t bmf = nor[QY8_NOR_BMF_OFF / 2];
     if (bmf != 0x005a) {
         dual_printf("[shutdown] BMF guard failed: %04x (expected 005a)\n", bmf);
-        munmap((void *)nor, QY8_NOR_SECTOR_SIZE);
+        munmap((void *)flash, flash_map_size);
         return -1;
     }
 
-    /*
-     * The same monitor's bmcr calls sector erase at 0x100000 and verifies
-     * erased data; it does not rewrite VEUP or its checksum. Keep this guard
-     * so erase cannot discard any other contents in the 128-KiB sector.
-     */
+    uint32_t checksum = 0;
+    for (unsigned int i = 0; i < 0x100; i++)
+        checksum += (i & 1) ? (nor[i / 2] >> 8) : (nor[i / 2] & 0xff);
+    checksum &= 0xffff;
+    uint16_t stored_checksum = nor[0x100 / 2];
+    if (stored_checksum != checksum) {
+        dual_printf("[shutdown] VEUP checksum guard failed: %04x != %04x\n",
+                    stored_checksum, (unsigned int)checksum);
+        munmap((void *)flash, flash_map_size);
+        return -1;
+    }
+
+    /* The traced Exit Update path only carries VEUP plus its 16-bit sum. */
     for (unsigned int i = QY8_NOR_VEUP_BYTES / 2;
          i < QY8_NOR_SECTOR_SIZE / 2; i++) {
         if (nor[i] != 0xffff) {
             dual_printf("[shutdown] NOR guard failed at %08x: %04x\n",
                         QY8_NOR_SECTOR_OFF + i * 2, nor[i]);
-            munmap((void *)nor, QY8_NOR_SECTOR_SIZE);
+            munmap((void *)flash, flash_map_size);
             return -1;
         }
     }
 
-    dual_printf("[shutdown] CFI %04x:%04x, BMF=%04x; erasing VEUP sector\n",
+    uint16_t write_buffer[QY8_NOR_WRITE_BYTES / 2];
+    for (unsigned int i = 0; i < QY8_NOR_WRITE_BYTES / 2; i++)
+        write_buffer[i] = 0xffff;
+    for (unsigned int i = 0; i < 0x100 / 2; i++)
+        write_buffer[i] = nor[i];
+    write_buffer[QY8_NOR_BMF_OFF / 2] = 0;
+    uint32_t new_checksum = 0;
+    for (unsigned int i = 0; i < 0x100; i++)
+        new_checksum += (i & 1) ? (write_buffer[i / 2] >> 8)
+                                : (write_buffer[i / 2] & 0xff);
+    new_checksum &= 0xffff;
+    write_buffer[0x100 / 2] = (uint16_t)new_checksum;
+
+    dual_printf("[shutdown] CFI %04x:%04x, BMF=%04x; erasing VEUP\n",
                 manuf, device, bmf);
-    /* Exact bmcr sequence: AA/55/80, AA/55, then 0x30 at 0x100000. */
-    qy8_nor_unlock(nor);
-    nor[QY8_NOR_UNLOCK0 / 2] = 0x0080;
-    qy8_nor_unlock(nor);
+    /* LeafSDTools CApi_SetBootMode(0): AA/55/80, AA/55, 30 at 0x100000. */
+    qy8_nor_unlock(flash);
+    flash[QY8_NOR_UNLOCK0 / 2] = 0x0080;
+    qy8_nor_unlock(flash);
     nor[0] = 0x0030;
 
     int erased = 0;
@@ -226,20 +249,68 @@ static int qy8_clear_bmf(void)
     nor[0] = 0x00f0;
     if (!erased) {
         dual_printf("[shutdown] NOR erase timed out; no BMF restore\n");
-        munmap((void *)nor, QY8_NOR_SECTOR_SIZE);
+        munmap((void *)flash, flash_map_size);
         return -1;
     }
 
-    /* bmcr leaves the whole VEUP sector erased; do not restore stale checksum. */
-    uint16_t after = nor[QY8_NOR_BMF_OFF / 2];
-    dual_printf("[shutdown] BMF after erase: %04x\n", after);
-    int sector_erased = after == 0xffff;
+    int sector_erased = 1;
     for (unsigned int i = 0; sector_erased && i < QY8_NOR_SECTOR_SIZE / 2; i++)
         sector_erased = nor[i] == 0xffff;
-    if (!sector_erased)
+    if (!sector_erased) {
         dual_printf("[shutdown] VEUP erase verification failed\n");
-    munmap((void *)nor, QY8_NOR_SECTOR_SIZE);
-    return sector_erased ? 0 : -1;
+        munmap((void *)flash, flash_map_size);
+        return -1;
+    }
+
+    /* Traced CApi write-buffer command: 25, 01FF, 512 words, 29. */
+    qy8_nor_unlock(flash);
+    nor[0] = 0x0025;
+    nor[0] = QY8_NOR_WRITE_BYTES / 2 - 1;
+    for (unsigned int i = 0; i < QY8_NOR_WRITE_BYTES / 2; i++)
+        nor[i] = write_buffer[i];
+    nor[0] = 0x0029;
+
+    int programmed = 0;
+    volatile uint16_t *last_word = nor + QY8_NOR_WRITE_BYTES / 2 - 1;
+    for (unsigned int i = 0; i < 1000000; i++) {
+        uint16_t first = *last_word;
+        uint16_t second = *last_word;
+        if (first & 0x0020) {
+            uint16_t third = *last_word;
+            if ((second ^ third) & 0x0040) {
+                dual_printf("[shutdown] NOR program DQ5 error\n");
+                break;
+            }
+        }
+        if (!((first ^ second) & 0x0040) &&
+            (second & 0x0080) == (write_buffer[QY8_NOR_WRITE_BYTES / 2 - 1] & 0x0080)) {
+            programmed = 1;
+            break;
+        }
+        usleep(1);
+    }
+    flash[0] = 0x00f0;
+    if (!programmed) {
+        dual_printf("[shutdown] NOR program timed out\n");
+        munmap((void *)flash, flash_map_size);
+        return -1;
+    }
+
+    uint32_t verify_sum = 0;
+    for (unsigned int i = 0; i < 0x100; i++)
+        verify_sum += (i & 1) ? (nor[i / 2] >> 8) : (nor[i / 2] & 0xff);
+    verify_sum &= 0xffff;
+    int valid = nor[QY8_NOR_BMF_OFF / 2] == 0 &&
+                nor[0x100 / 2] == verify_sum &&
+                verify_sum == new_checksum;
+    for (unsigned int i = QY8_NOR_VEUP_BYTES / 2;
+         valid && i < QY8_NOR_SECTOR_SIZE / 2; i++)
+        valid = nor[i] == 0xffff;
+    dual_printf("[shutdown] VEUP verify: BMF=%04x checksum=%04x (%s)\n",
+                nor[QY8_NOR_BMF_OFF / 2], nor[0x100 / 2],
+                valid ? "ok" : "failed");
+    munmap((void *)flash, flash_map_size);
+    return valid ? 0 : -1;
 }
 
 static void handle_power_action(void)
@@ -256,7 +327,7 @@ static void handle_power_action(void)
         return;
     }
 
-    dual_printf("[shutdown] BMF cleared; remove the card now\n");
+    dual_printf("[shutdown] BMF normalized; remove the card now\n");
     int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
     if (fd < 0) {
         dual_printf("[shutdown] /dev/mem open for WDT failed: %d\n", errno);
@@ -271,8 +342,8 @@ static void handle_power_action(void)
     }
     /*
      * QY8652NB Software Update (T269): WTCNT=1,250,000 with key 0x5A,
-     * RSTCR=0x550F4240, then WTCSR=0xA50000C0; source disassembly and trace
-     * are documented in nissan-can-explore/docs/143-qy8-software-update-reboot.md.
+     * RSTCR=0x550F4240, then WTCSR=0xA50000C0. This is the observed
+     * QY8652NB Software Update watchdog restart sequence.
      */
     wdt[0] = 0x5a1312d0;
     wdt[2] = 0x550f4240;
