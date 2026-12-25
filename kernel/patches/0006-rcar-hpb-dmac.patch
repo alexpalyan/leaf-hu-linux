@@ -1,0 +1,17 @@
+--- a/drivers/dma/sh/Kconfig
++++ b/drivers/dma/sh/Kconfig
+@@ -28,0 +29,10 @@
++config RCAR_HPB_DMAE
++	tristate "Renesas R-Car HPB-DMAC"
++	depends on ARCH_RENESAS || COMPILE_TEST
++	select SH_DMAE_BASE
++	select DMA_ENGINE
++	help
++	  Enable the R-Car HPB-DMAC provider used by the R8A7778 SDHI host.
++	  The R8A7778 device-tree binding may expose multiple logical request
++	  channels for a single physical DMA channel.
++
+--- a/drivers/dma/sh/Makefile
++++ b/drivers/dma/sh/Makefile
+@@ -18,0 +19,1 @@
++obj-$(CONFIG_RCAR_HPB_DMAE) += rcar-hpbdma.o

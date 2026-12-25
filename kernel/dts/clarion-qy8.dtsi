@@ -115,6 +115,21 @@
 			status = "okay";
 		};
 
+		hpb_dmac: dma-controller@ffc08000 {
+			compatible = "renesas,rcar-hpb-dmac-r8a7778";
+			reg = <0xffc08000 0x1000>,
+			      <0xffc09000 0x170>,
+			      <0xffc00300 0x4>,
+			      <0xffc00400 0x4>;
+			reg-names = "channels", "common", "async-reset", "async-mode";
+			interrupt-parent = <&gic>;
+			interrupts = <0 94 4>;
+			interrupt-names = "channel21";
+			#dma-cells = <1>;
+			dma-controller;
+			status = "okay";
+		};
+
 		sdhi0: mmc@ffe4c000 {
 			compatible = "renesas,sdhi-r8a7778", "renesas,rcar-gen1-sdhi";
 			reg = <0xffe4c000 0x100>;
@@ -122,6 +137,8 @@
 			interrupts = <0 87 4>;
 			clocks = <&p_clk>;
 			clock-names = "core";
+			dmas = <&hpb_dmac 0>, <&hpb_dmac 1>;
+			dma-names = "tx", "rx";
 			vmmc-supply = <&sdhi0_vcc>;
 			vqmmc-supply = <&sdhi0_vcc>;
 			bus-width = <4>;
