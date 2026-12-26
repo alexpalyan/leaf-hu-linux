@@ -11,7 +11,6 @@
  */
 
 #include <linux/dmaengine.h>
-#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
@@ -42,7 +41,6 @@
 #define HPB_DMAE_DINTSR0	0x0c
 #define HPB_DMAE_DINTCR0	0x14
 #define HPB_DMAE_DINTMR0	0x1c
-#define HPB_DMAE_HSRSTR(n)	(0x40 + (n) * 4)
 
 #define HPB_DMAE_DCMDR_DQSPD	BIT(6)
 #define HPB_DMAE_DCMDR_DQEND	BIT(2)
@@ -56,6 +54,7 @@
 #define HPB_DMAE_SDHI0_RX_PORT	0x0d00
 #define HPB_DMAE_SDHI0_ADDR	0xffe4c030
 #define HPB_DMAE_SDHI0_ASYNC_RESET	BIT(1)
+#define HPB_DMAE_SDHI0_ASYNC_MULTI	BIT(1)
 
 /* DCR values observed on the R8A7778 SDHI0 WinCE transfer path. */
 #define HPB_DMAE_DCR_SDHI_TX_SINGLE	0x00000121
@@ -190,22 +189,12 @@ static void hpb_dmae_async_reset(struct hpb_dmae_device *hpbdev, u32 data)
 {
 	unsigned long flags;
 	u32 value;
-	int timeout = 10000;
 
 	spin_lock_irqsave(&hpbdev->reg_lock, flags);
 	value = ioread32(hpbdev->reset_reg) | data;
 	iowrite32(value, hpbdev->reset_reg);
-	do {
-		value = ioread32(hpbdev->reset_reg);
-		if ((value & data) == data)
-			break;
-		udelay(10);
-	} while (timeout--);
-
-	if (timeout < 0)
-		dev_err(hpbdev->shdma_dev.dma_dev.dev,
-			"async reset timed out for mask %#x\n", data);
-
+	/* Hardware readback semantics are unknown; keep the WinCE RMW pair. */
+	value = ioread32(hpbdev->reset_reg);
 	iowrite32(value & ~data, hpbdev->reset_reg);
 	spin_unlock_irqrestore(&hpbdev->reg_lock, flags);
 }
@@ -321,19 +310,22 @@ static int hpb_dmae_desc_setup(struct shdma_chan *schan,
 		struct hpb_dmae_device *hpbdev = to_dev(schan);
 
 		chan->setup_first = false;
-		hpb_dmae_async_reset(hpbdev, chan->request->async_reset);
-		/* WinCE configures SDHI0's async transfer as MULTI (zero). */
-		hpb_dmae_set_async_mode(hpbdev, chan->request->async_mode_mask, 0);
 		chan->xmit_shift =
 			(desc->hw.dcr == HPB_DMAE_DCR_SDHI_TX_MULTI ||
 			 desc->hw.dcr == HPB_DMAE_DCR_SDHI_RX_MULTI) ? 2 : 1;
 		hpb_dmae_chan_write(chan, HPB_DMAE_DPTR, chan->request->dptr);
 		hpb_dmae_chan_write(chan, HPB_DMAE_DSTPR,
 				    HPB_DMAE_DSTPR_DMSTP);
+		hpb_dmae_async_reset(hpbdev, chan->request->async_reset);
 		hpb_dmae_chan_write(chan, HPB_DMAE_DSAR0, desc->hw.sar);
 		hpb_dmae_chan_write(chan, HPB_DMAE_DDAR0, desc->hw.dar);
 		hpb_dmae_chan_write(chan, HPB_DMAE_DTCR0,
 				    desc->hw.tcr >> chan->xmit_shift);
+		/* WinCE sets ASYNCMDR bit 1 for the multi-block DCRs only. */
+		hpb_dmae_set_async_mode(hpbdev,
+					chan->request->async_mode_mask,
+					(desc->hw.dcr == chan->request->dcr_multi) ?
+					HPB_DMAE_SDHI0_ASYNC_MULTI : 0);
 		hpb_dmae_chan_write(chan, HPB_DMAE_DCR, desc->hw.dcr);
 	}
 
@@ -368,11 +360,10 @@ static void hpb_dmae_start_xfer(struct shdma_chan *schan,
 	spin_unlock_irqrestore(&hpbdev->arb_lock, flags);
 
 	if (!desc->preloaded) {
-		hpb_dmae_async_reset(hpbdev, chan->request->async_reset);
-		hpb_dmae_set_async_mode(hpbdev, chan->request->async_mode_mask, 0);
 		hpb_dmae_chan_write(chan, HPB_DMAE_DPTR, chan->request->dptr);
 		hpb_dmae_chan_write(chan, HPB_DMAE_DSTPR,
 				    HPB_DMAE_DSTPR_DMSTP);
+		hpb_dmae_async_reset(hpbdev, chan->request->async_reset);
 		chan->xmit_shift =
 			(desc->hw.dcr == HPB_DMAE_DCR_SDHI_TX_MULTI ||
 			 desc->hw.dcr == HPB_DMAE_DCR_SDHI_RX_MULTI) ? 2 : 1;
@@ -380,6 +371,10 @@ static void hpb_dmae_start_xfer(struct shdma_chan *schan,
 		hpb_dmae_chan_write(chan, HPB_DMAE_DDAR0, desc->hw.dar);
 		hpb_dmae_chan_write(chan, HPB_DMAE_DTCR0,
 				    desc->hw.tcr >> chan->xmit_shift);
+		hpb_dmae_set_async_mode(hpbdev,
+					chan->request->async_mode_mask,
+					(desc->hw.dcr == chan->request->dcr_multi) ?
+					HPB_DMAE_SDHI0_ASYNC_MULTI : 0);
 		hpb_dmae_chan_write(chan, HPB_DMAE_DCR, desc->hw.dcr);
 	}
 	hpb_dmae_chan_write(chan, HPB_DMAE_DCMDR, HPB_DMAE_DCMDR_DMEN);
@@ -675,9 +670,6 @@ static int hpb_dmae_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	/* Reset only the physical SDHI0 channel used by this provider. */
-	iowrite32(1, hpbdev->comm_reg +
-		  HPB_DMAE_HSRSTR(HPB_DMAE_SDHI0_CH));
 	pm_runtime_put(&pdev->dev);
 
 	dma_dev = &hpbdev->shdma_dev.dma_dev;
