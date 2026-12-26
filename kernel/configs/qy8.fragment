@@ -28,6 +28,7 @@ CONFIG_ARM_GIC=y
 
 CONFIG_FRAMEBUFFER_CONSOLE_DETECT_PRIMARY=y
 CONFIG_FRAMEBUFFER_CONSOLE_ROTATION=y
+CONFIG_FONT_SUN12x22=y
 
 # QY8 USB host and device class support
 CONFIG_USB_SUPPORT=y
@@ -36,11 +37,45 @@ CONFIG_USB_EHCI_HCD=y
 CONFIG_USB_EHCI_HCD_PLATFORM=y
 CONFIG_USB_OHCI_HCD=y
 CONFIG_USB_OHCI_HCD_PLATFORM=y
+# USB HID core and generic USB keyboard transport.
+CONFIG_HID_SUPPORT=y
+CONFIG_HID=y
+CONFIG_USB_HID=y
+CONFIG_HID_GENERIC=y
+# Input event core and keyboard input events for the console shell.
+CONFIG_INPUT=y
+CONFIG_INPUT_KEYBOARD=y
+# Keep kernel VT console support explicit for USB keyboard input on tty0.
+CONFIG_VT=y
+CONFIG_VT_CONSOLE=y
 CONFIG_USB_ACM=y
 CONFIG_USB_SERIAL=y
 CONFIG_USB_SERIAL_OPTION=y
 CONFIG_USB_SERIAL_QUALCOMM=y
 CONFIG_NLS=y
+# MMC block layer and the Renesas SDHI host used by the QY8 Map SD slot.
+CONFIG_MMC=y
+CONFIG_MMC_BLOCK=y
+CONFIG_MMC_SDHI=y
+# SDHI reuses the TMIO MMC core.
+CONFIG_MMC_TMIO_CORE=y
+# HPB-DMAC provider used by SDHI0 for both data directions.
+CONFIG_COMPILE_TEST=y
+CONFIG_DMADEVICES=y
+CONFIG_SH_DMAE_BASE=y
+CONFIG_RCAR_HPB_DMAE=y
+# Fixed 3.3 V SD card supply for MMC OCR detection.
+CONFIG_REGULATOR=y
+CONFIG_REGULATOR_FIXED_VOLTAGE=y
+# Temporary for SDHI bring-up: enables dynamic driver diagnostics.
+CONFIG_DYNAMIC_DEBUG=y
+# Temporary for SDHI bring-up: exposes devices_deferred in debugfs.
+CONFIG_DEBUG_FS=y
+# FAT32/VFAT filesystem and ASCII-compatible FAT filename code pages.
+CONFIG_FAT_FS=y
+CONFIG_VFAT_FS=y
+CONFIG_NLS_CODEPAGE_437=y
+CONFIG_NLS_ISO8859_1=y
 # Cortex-A9 & PL310 Errata
 CONFIG_PL310_ERRATA_588369=y
 CONFIG_ARM_ERRATA_814220=y

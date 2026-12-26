@@ -16,6 +16,9 @@
 #include <errno.h>
 #include <stdint.h>
 #include <stdarg.h>
+#if defined(__arm__)
+#include <dirent.h>
+#endif
 #if defined(__sh__)
 static volatile sig_atomic_t power_action;
 static int screen_fd = -1;
@@ -119,24 +122,810 @@ static int read_qy7_dipsw(uint16_t *raw, uint8_t *val)
 
 #elif defined(__arm__)
 
-#define BCTL_BASE   0x18800000
-#define BCTL_DIPSW  0x02
+#define QY8_NOR_BASE          0x00000000u
+#define QY8_NOR_SECTOR_OFF    0x00100000u
+#define QY8_NOR_SECTOR_SIZE   0x00020000u
+#define QY8_NOR_VEUP_BYTES    0x00000102u
+#define QY8_NOR_WRITE_BYTES   0x00000400u
+#define QY8_NOR_BMF_OFF       0x00000010u
+#define QY8_NOR_UNLOCK0       0x00000aaau
+#define QY8_NOR_UNLOCK1       0x00000554u
+#define QY8_NOR_ID_MANUF      0x0089u
+#define QY8_NOR_ID_DEVICE     0x227eu
+#define QY8_WDT_BASE          0xffcc0000u
 
-/* Read DIPSW via /dev/mem, 16-bit access only; -1 on failure */
-static int read_bctl_dipsw(uint16_t *raw)
+enum qy8_nor_clear_result {
+    QY8_NOR_CLEAR_OK,
+    QY8_NOR_CLEAR_NOT_WRITTEN,
+    QY8_NOR_CLEAR_ERASE_FAILED,
+    QY8_NOR_CLEAR_SECTOR_ERASED,
+    QY8_NOR_CLEAR_VERIFY_FAILED,
+};
+
+static volatile sig_atomic_t power_action;
+static void dual_printf(const char *fmt, ...);
+
+static void qy8_nor_unlock(volatile uint16_t *flash)
 {
-    int fd = open("/dev/mem", O_RDONLY | O_SYNC);
+    flash[QY8_NOR_UNLOCK0 / 2] = 0x00aa;
+    flash[QY8_NOR_UNLOCK1 / 2] = 0x0055;
+}
+
+static void qy8_nor_write_buffer_abort_reset(volatile uint16_t *flash)
+{
+    qy8_nor_unlock(flash);
+    flash[QY8_NOR_UNLOCK0 / 2] = 0x00f0;
+}
+
+static enum qy8_nor_clear_result qy8_clear_bmf(void)
+{
+    int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
     if (fd < 0) {
-        return -1;
+        dual_printf("[shutdown] /dev/mem open failed: %d\n", errno);
+        return QY8_NOR_CLEAR_NOT_WRITTEN;
     }
-    void *p = mmap(NULL, 0x1000, PROT_READ, MAP_SHARED, fd, BCTL_BASE);
+
+    const size_t flash_map_size = QY8_NOR_SECTOR_OFF + QY8_NOR_SECTOR_SIZE;
+    volatile uint16_t *flash = mmap(NULL, flash_map_size,
+                                  PROT_READ | PROT_WRITE, MAP_SHARED,
+                                  fd, QY8_NOR_BASE);
     close(fd);
-    if (p == MAP_FAILED) {
+    if (flash == MAP_FAILED) {
+        dual_printf("[shutdown] NOR mmap failed: %d\n", errno);
+        return QY8_NOR_CLEAR_NOT_WRITTEN;
+    }
+    volatile uint16_t *nor = flash + QY8_NOR_SECTOR_OFF / 2;
+
+    /*
+     * The QY8 LeafSDTools Exit Update Mode trace uses AMD autoselect with
+     * AA@0x0AAA, 55@0x0554, 90@0x0AAA, then F0 to return to array mode.
+     */
+    flash[0] = 0x00f0;
+    qy8_nor_unlock(flash);
+    flash[QY8_NOR_UNLOCK0 / 2] = 0x0090;
+    uint16_t manuf = flash[0];
+    uint16_t device = flash[1];
+    flash[0] = 0x00f0;
+    if (manuf != QY8_NOR_ID_MANUF || device != QY8_NOR_ID_DEVICE) {
+        dual_printf("[shutdown] CFI ID mismatch: %04x:%04x\n", manuf, device);
+        munmap((void *)flash, flash_map_size);
+        return QY8_NOR_CLEAR_NOT_WRITTEN;
+    }
+
+    uint16_t bmf = nor[QY8_NOR_BMF_OFF / 2];
+    if (bmf != 0x005a) {
+        dual_printf("[shutdown] BMF guard failed: %04x (expected 005a)\n", bmf);
+        munmap((void *)flash, flash_map_size);
+        return QY8_NOR_CLEAR_NOT_WRITTEN;
+    }
+
+    uint32_t checksum = 0;
+    for (unsigned int i = 0; i < 0x100; i++)
+        checksum += (i & 1) ? (nor[i / 2] >> 8) : (nor[i / 2] & 0xff);
+    checksum &= 0xffff;
+    uint16_t stored_checksum = nor[0x100 / 2];
+    if (stored_checksum != checksum) {
+        dual_printf("[shutdown] VEUP checksum guard failed: %04x != %04x\n",
+                    stored_checksum, (unsigned int)checksum);
+        munmap((void *)flash, flash_map_size);
+        return QY8_NOR_CLEAR_NOT_WRITTEN;
+    }
+
+    /* The traced Exit Update path only carries VEUP plus its 16-bit sum. */
+    for (unsigned int i = QY8_NOR_VEUP_BYTES / 2;
+         i < QY8_NOR_SECTOR_SIZE / 2; i++) {
+        if (nor[i] != 0xffff) {
+            dual_printf("[shutdown] NOR guard failed at %08x: %04x\n",
+                        QY8_NOR_SECTOR_OFF + i * 2, nor[i]);
+            munmap((void *)flash, flash_map_size);
+            return QY8_NOR_CLEAR_NOT_WRITTEN;
+        }
+    }
+
+    uint16_t write_buffer[QY8_NOR_WRITE_BYTES / 2];
+    for (unsigned int i = 0; i < QY8_NOR_WRITE_BYTES / 2; i++)
+        write_buffer[i] = 0xffff;
+    for (unsigned int i = 0; i < 0x100 / 2; i++)
+        write_buffer[i] = nor[i];
+    write_buffer[QY8_NOR_BMF_OFF / 2] = 0;
+    uint32_t new_checksum = 0;
+    for (unsigned int i = 0; i < 0x100; i++)
+        new_checksum += (i & 1) ? (write_buffer[i / 2] >> 8)
+                                : (write_buffer[i / 2] & 0xff);
+    new_checksum &= 0xffff;
+    write_buffer[0x100 / 2] = (uint16_t)new_checksum;
+
+    dual_printf("[shutdown] CFI %04x:%04x, BMF=%04x; erasing VEUP\n",
+                manuf, device, bmf);
+    /* LeafSDTools CApi_SetBootMode(0): AA/55/80, AA/55, 30 at 0x100000. */
+    qy8_nor_unlock(flash);
+    flash[QY8_NOR_UNLOCK0 / 2] = 0x0080;
+    qy8_nor_unlock(flash);
+    nor[0] = 0x0030;
+
+    int erased = 0;
+    for (unsigned int i = 0; i < 1000000; i++) {
+        uint16_t first = nor[0];
+        uint16_t second = nor[0];
+        if (first & 0x0020) { /* DQ5: confirm timeout/error with one more read. */
+            uint16_t third = nor[0];
+            if ((second ^ third) & 0x0040) {
+                dual_printf("[shutdown] NOR erase DQ5 error\n");
+                break;
+            }
+        }
+        if (!((first ^ second) & 0x0040) && (second & 0x0080)) {
+            erased = 1;
+            break;
+        }
+        usleep(1);
+    }
+    nor[0] = 0x00f0;
+    if (!erased) {
+        dual_printf("[shutdown] NOR erase timed out; no BMF restore\n");
+        munmap((void *)flash, flash_map_size);
+        return QY8_NOR_CLEAR_ERASE_FAILED;
+    }
+
+    int sector_erased = 1;
+    for (unsigned int i = 0; sector_erased && i < QY8_NOR_SECTOR_SIZE / 2; i++)
+        sector_erased = nor[i] == 0xffff;
+    if (!sector_erased) {
+        dual_printf("[shutdown] VEUP erase verification failed\n");
+        munmap((void *)flash, flash_map_size);
+        return QY8_NOR_CLEAR_ERASE_FAILED;
+    }
+
+    /* Traced CApi write-buffer command: 25, 01FF, 512 words, 29. */
+    qy8_nor_unlock(flash);
+    nor[0] = 0x0025;
+    nor[0] = QY8_NOR_WRITE_BYTES / 2 - 1;
+    for (unsigned int i = 0; i < QY8_NOR_WRITE_BYTES / 2; i++)
+        nor[i] = write_buffer[i];
+    nor[0] = 0x0029;
+
+    int programmed = 0;
+    volatile uint16_t *last_word = nor + QY8_NOR_WRITE_BYTES / 2 - 1;
+    for (unsigned int i = 0; i < 1000000; i++) {
+        uint16_t first = *last_word;
+        uint16_t second = *last_word;
+        if (first & 0x0020) {
+            uint16_t third = *last_word;
+            if ((second ^ third) & 0x0040) {
+                dual_printf("[shutdown] NOR program DQ5 error\n");
+                break;
+            }
+        }
+        if (!((first ^ second) & 0x0040) &&
+            (second & 0x0080) == (write_buffer[QY8_NOR_WRITE_BYTES / 2 - 1] & 0x0080)) {
+            programmed = 1;
+            break;
+        }
+        usleep(1);
+    }
+    if (!programmed) {
+        qy8_nor_write_buffer_abort_reset(flash);
+        dual_printf("[shutdown] NOR write-buffer abort reset sent\n");
+        munmap((void *)flash, flash_map_size);
+        return QY8_NOR_CLEAR_SECTOR_ERASED;
+    }
+    flash[0] = 0x00f0;
+
+    uint32_t verify_sum = 0;
+    for (unsigned int i = 0; i < 0x100; i++)
+        verify_sum += (i & 1) ? (nor[i / 2] >> 8) : (nor[i / 2] & 0xff);
+    verify_sum &= 0xffff;
+    int valid = nor[QY8_NOR_BMF_OFF / 2] == 0 &&
+                nor[0x100 / 2] == verify_sum &&
+                verify_sum == new_checksum;
+    for (unsigned int i = QY8_NOR_VEUP_BYTES / 2;
+         valid && i < QY8_NOR_SECTOR_SIZE / 2; i++)
+        valid = nor[i] == 0xffff;
+    dual_printf("[shutdown] VEUP verify: BMF=%04x checksum=%04x (%s)\n",
+                nor[QY8_NOR_BMF_OFF / 2], nor[0x100 / 2],
+                valid ? "ok" : "failed");
+    munmap((void *)flash, flash_map_size);
+    return valid ? QY8_NOR_CLEAR_OK : QY8_NOR_CLEAR_VERIFY_FAILED;
+}
+
+static void handle_power_action(void)
+{
+    sig_atomic_t action = power_action;
+    if (!action)
+        return;
+    power_action = 0;
+
+    dual_printf("[shutdown] requested (signal %d); syncing\n", (int)action);
+    sync();
+    enum qy8_nor_clear_result clear_result = qy8_clear_bmf();
+    if (clear_result == QY8_NOR_CLEAR_NOT_WRITTEN) {
+        dual_printf("[shutdown] nothing written; NOR guard failed; watchdog not armed\n");
+        return;
+    }
+    if (clear_result == QY8_NOR_CLEAR_ERASE_FAILED) {
+        dual_printf("[shutdown] erase failed; NOR state uncertain; watchdog not armed\n");
+        return;
+    }
+    if (clear_result == QY8_NOR_CLEAR_SECTOR_ERASED) {
+        dual_printf("[shutdown] sector erased, VEUP block not programmed; watchdog not armed\n");
+        return;
+    }
+    if (clear_result == QY8_NOR_CLEAR_VERIFY_FAILED) {
+        dual_printf("[shutdown] VEUP was programmed; verification mismatch; watchdog not armed\n");
+        return;
+    }
+
+    dual_printf("[shutdown] BMF normalized; remove the card now\n");
+    int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
+    if (fd < 0) {
+        dual_printf("[shutdown] /dev/mem open for WDT failed: %d\n", errno);
+        return;
+    }
+    volatile uint32_t *wdt = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE,
+                                  MAP_SHARED, fd, QY8_WDT_BASE);
+    close(fd);
+    if (wdt == MAP_FAILED) {
+        dual_printf("[shutdown] WDT mmap failed: %d\n", errno);
+        return;
+    }
+    /*
+     * QY8652NB Software Update (T269): WTCNT=1,250,000 with key 0x5A,
+     * RSTCR=0x550F4240, then WTCSR=0xA50000C0. This is the observed
+     * QY8652NB Software Update watchdog restart sequence.
+     */
+    wdt[0] = 0x5a1312d0;
+    wdt[2] = 0x550f4240;
+    wdt[1] = 0xa50000c0;
+    munmap((void *)wdt, 0x1000);
+    for (;;)
+        pause();
+}
+
+static void init_signal_handler(int signo)
+{
+    if (signo == SIGUSR1)
+        power_action = signo;
+}
+
+#define QY8_USBPHY_BASE 0xFFE70800u
+#define QY8_USBPHY_MAP_BASE 0xFFE70000u
+#define QY8_USBPCTRL0   0x00u
+#define QY8_USBPCTRL1   0x04u
+#define QY8_USBST       0x08u
+#define QY8_USBEH0      0x0Cu
+#define QY8_USBOH0      0x1Cu
+#define QY8_HSQCTL1     0x24u
+#define QY8_HSQCTL2     0x28u
+#define QY8_PHY_ENB     (1u << 0)
+#define QY8_PLL_ENB     (1u << 1)
+#define QY8_PHY_RST     (1u << 2)
+#define QY8_ST_ACT      (1u << 31)
+#define QY8_ST_PLL      (1u << 30)
+
+static int screen_fd = -1;
+static int serial_fd = -1;
+static int report_fd = -1;
+
+static void report_only_printf(const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    if (report_fd >= 0)
+        vdprintf(report_fd, fmt, args);
+    va_end(args);
+}
+
+static void dual_printf(const char *fmt, ...)
+{
+    va_list args, screen_args, report_args, serial_args;
+    va_start(args, fmt);
+    va_copy(screen_args, args);
+    va_copy(report_args, args);
+    va_copy(serial_args, args);
+    if (screen_fd >= 0)
+        vdprintf(screen_fd, fmt, screen_args);
+    if (report_fd >= 0)
+        vdprintf(report_fd, fmt, report_args);
+    else if (serial_fd >= 0)
+        vdprintf(serial_fd, fmt, serial_args);
+    if (screen_fd < 0 && report_fd < 0 && serial_fd < 0)
+        vprintf(fmt, args);
+    va_end(serial_args);
+    va_end(report_args);
+    va_end(screen_args);
+    va_end(args);
+}
+
+static int init_qy8_usb_phy(void)
+{
+    int fd = open("/dev/mem", O_RDWR | O_SYNC);
+    if (fd < 0) {
+        dual_printf("[PHY] /dev/mem open failed: %d\n", errno);
         return -1;
     }
-    *raw = *(volatile uint16_t *)((uint8_t *)p + BCTL_DIPSW);
-    munmap(p, 0x1000);
+    uint8_t *map = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE,
+                        MAP_SHARED, fd, QY8_USBPHY_MAP_BASE);
+    close(fd);
+    if (map == MAP_FAILED) {
+        dual_printf("[PHY] mmap 0x%08x failed: %d\n", QY8_USBPHY_MAP_BASE, errno);
+        return -1;
+    }
+    volatile uint32_t *regs = (volatile uint32_t *)(map +
+                                            (QY8_USBPHY_BASE - QY8_USBPHY_MAP_BASE));
+
+    uint32_t pctrl0 = regs[QY8_USBPCTRL0 / 4];
+    uint32_t pctrl1 = regs[QY8_USBPCTRL1 / 4];
+    uint32_t status = regs[QY8_USBST / 4];
+    dual_printf("[PHY] PCTRL0=%08x PCTRL1=%08x USBST=%08x\n",
+                pctrl0, pctrl1, status);
+    if (status == (QY8_ST_ACT | QY8_ST_PLL)) {
+        dual_printf("[PHY] already ready; no writes (OK)\n");
+        munmap(map, 0x1000);
+        return 0;
+    }
+
+    regs[QY8_USBPCTRL1 / 4] = QY8_PHY_ENB;
+    pctrl1 = regs[QY8_USBPCTRL1 / 4];
+    uint32_t pctrl1_step1 = pctrl1;
+    regs[QY8_USBPCTRL1 / 4] = QY8_PHY_ENB | QY8_PLL_ENB;
+    pctrl1 = regs[QY8_USBPCTRL1 / 4];
+    dual_printf("[PHY] PCTRL1 step1=%08x step2=%08x\n", pctrl1_step1, pctrl1);
+    /* rcar_phy_platform_data.ferrite_bead defaults false: HSQCTL1=0, HSQCTL2=7. */
+    regs[QY8_HSQCTL1 / 4] = 0;
+    uint32_t hsqctl1 = regs[QY8_HSQCTL1 / 4];
+    regs[QY8_HSQCTL2 / 4] = 7;
+    dual_printf("[PHY] HSQCTL1=%08x HSQCTL2=%08x ferrite=0\n",
+                hsqctl1, regs[QY8_HSQCTL2 / 4]);
+
+    int attempt;
+    for (attempt = 0; attempt < 1024; attempt++) {
+        usleep(10);
+        status = regs[QY8_USBST / 4];
+        if (status == (QY8_ST_ACT | QY8_ST_PLL))
+            break;
+    }
+    dual_printf("[PHY] USBST poll=%d value=%08x (%s)\n",
+                attempt < 1024 ? attempt + 1 : 1024, status,
+                status == (QY8_ST_ACT | QY8_ST_PLL) ? "ready" : "TIMEOUT");
+    if (status != (QY8_ST_ACT | QY8_ST_PLL)) {
+        munmap(map, 0x1000);
+        return -2;
+    }
+
+    regs[QY8_USBPCTRL1 / 4] = QY8_PHY_ENB | QY8_PLL_ENB | QY8_PHY_RST;
+    pctrl1 = regs[QY8_USBPCTRL1 / 4];
+    uint32_t pctrl1_step3 = pctrl1;
+    /* v4.4 driver uses zeroed rcar_phy_platform_data for unspecified board pins. */
+    regs[QY8_USBPCTRL0 / 4] = 0;
+    uint32_t pctrl0_after = regs[QY8_USBPCTRL0 / 4];
+    dual_printf("[PHY] PCTRL1 step3=%08x PCTRL0 pdata-default=%08x\n",
+                pctrl1_step3, pctrl0_after);
+    regs[QY8_USBEH0 / 4] = 0;
+    uint32_t usbeh0 = regs[QY8_USBEH0 / 4];
+    regs[QY8_USBOH0 / 4] = 0;
+    dual_printf("[PHY] USBEH0=%08x USBOH0=%08x init OK\n",
+                usbeh0, regs[QY8_USBOH0 / 4]);
+    munmap(map, 0x1000);
     return 0;
+}
+
+static int read_sys_attr(const char *path, char *buf, size_t size)
+{
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return -1;
+    if (!fgets(buf, size, f)) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    buf[strcspn(buf, "\r\n")] = '\0';
+    return 0;
+}
+
+static int count_usb_devices(void)
+{
+    DIR *dir = opendir("/sys/bus/usb/devices");
+    if (!dir)
+        return 0;
+    int count = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (strchr(entry->d_name, ':') || !strchr(entry->d_name, '-'))
+            continue;
+        char path[512], value[64], product[64];
+        snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/idVendor", entry->d_name);
+        if (read_sys_attr(path, value, sizeof(value)) < 0)
+            continue;
+        snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/idProduct", entry->d_name);
+        if (read_sys_attr(path, product, sizeof(product)) < 0)
+            continue;
+        snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/descriptors", entry->d_name);
+        FILE *descriptors = fopen(path, "rb");
+        if (descriptors) {
+            fclose(descriptors);
+            count++;
+        }
+    }
+    closedir(dir);
+    return count;
+}
+
+static int wait_usb_devices(unsigned int seconds)
+{
+    for (unsigned int elapsed = 0; elapsed <= seconds; elapsed++) {
+        if (count_usb_devices() > 0) {
+            sleep(1);
+            return 1;
+        }
+        if (elapsed < seconds)
+            sleep(1);
+    }
+    return 0;
+}
+
+static int contains_case(const char *line, const char *needle)
+{
+    size_t n = strlen(needle);
+    for (; *line; line++) {
+        size_t i;
+        for (i = 0; i < n && line[i]; i++) {
+            char a = line[i] >= 'A' && line[i] <= 'Z' ? line[i] + ('a' - 'A') : line[i];
+            char b = needle[i] >= 'A' && needle[i] <= 'Z' ? needle[i] + ('a' - 'A') : needle[i];
+            if (a != b)
+                break;
+        }
+        if (i == n)
+            return 1;
+    }
+    return 0;
+}
+
+static void print_usb_descriptors(const char *device, const char *base)
+{
+    char path[768];
+    snprintf(path, sizeof(path), "%s/descriptors", base);
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        dual_printf("[USB] %s descriptors unavailable\n", device);
+        return;
+    }
+    unsigned char data[4096];
+    size_t n = fread(data, 1, sizeof(data), f);
+    fclose(f);
+    for (size_t off = 0; off < n; off += 16) {
+        dual_printf("[USB] %04zx:", off);
+        size_t end = off + 16 < n ? off + 16 : n;
+        for (size_t i = off; i < end; i++)
+            dual_printf(" %02x", data[i]);
+        dual_printf("\n");
+    }
+}
+
+static void print_usb_inventory(int root_hubs)
+{
+    DIR *dir = opendir("/sys/bus/usb/devices");
+    if (!dir) {
+        dual_printf("[USB] cannot open /sys/bus/usb/devices\n");
+        return;
+    }
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (strchr(entry->d_name, ':'))
+            continue;
+        if ((root_hubs && strchr(entry->d_name, '-')) ||
+            (!root_hubs && !strchr(entry->d_name, '-')))
+            continue;
+        char base[512], path[768], vendor[32], product_id[32];
+        snprintf(base, sizeof(base), "/sys/bus/usb/devices/%s", entry->d_name);
+        snprintf(path, sizeof(path), "%s/idVendor", base);
+        if (read_sys_attr(path, vendor, sizeof(vendor)) < 0)
+            continue;
+        snprintf(path, sizeof(path), "%s/idProduct", base);
+        if (read_sys_attr(path, product_id, sizeof(product_id)) < 0)
+            strcpy(product_id, "????");
+        dual_printf("[USB] %s %s:%s", entry->d_name, vendor, product_id);
+        const char *attrs[] = {"manufacturer", "product", "speed", "bNumConfigurations"};
+        const char *labels[] = {"mfr", "prod", "speed", "configs"};
+        for (size_t a = 0; a < 4; a++) {
+            char value[128];
+            snprintf(path, sizeof(path), "%s/%s", base, attrs[a]);
+            if (read_sys_attr(path, value, sizeof(value)) == 0)
+                dual_printf(" %s=%s", labels[a], value);
+        }
+        dual_printf("\n");
+
+        char iface_parent[512];
+        if (!strncmp(entry->d_name, "usb", 3) && entry->d_name[3] >= '0' &&
+            entry->d_name[3] <= '9')
+            snprintf(iface_parent, sizeof(iface_parent), "%s-0", entry->d_name + 3);
+        else
+            snprintf(iface_parent, sizeof(iface_parent), "%s", entry->d_name);
+        DIR *sub = opendir("/sys/bus/usb/devices");
+        if (sub) {
+            struct dirent *iface;
+            while ((iface = readdir(sub))) {
+                size_t parent_len = strlen(iface_parent);
+                if (strncmp(iface->d_name, iface_parent, parent_len) ||
+                    iface->d_name[parent_len] != ':')
+                    continue;
+                char ibase[512], value[512], driverpath[768], target[512];
+                snprintf(ibase, sizeof(ibase), "/sys/bus/usb/devices/%s", iface->d_name);
+                const char *fields[] = {"bInterfaceNumber", "bInterfaceClass",
+                                        "bInterfaceSubClass", "bInterfaceProtocol"};
+                char vals[4][32] = {{0}};
+                for (size_t i = 0; i < 4; i++) {
+                    snprintf(path, sizeof(path), "%s/%s", ibase, fields[i]);
+                    if (read_sys_attr(path, vals[i], sizeof(vals[i])) < 0)
+                        strcpy(vals[i], "?");
+                }
+                snprintf(driverpath, sizeof(driverpath), "%s/driver", ibase);
+                ssize_t len = readlink(driverpath, target, sizeof(target) - 1);
+                if (len >= 0) {
+                    target[len] = '\0';
+                    const char *slash = strrchr(target, '/');
+                    snprintf(value, sizeof(value), "%s", slash ? slash + 1 : target);
+                } else {
+                    strcpy(value, "none");
+                }
+                dual_printf("[USB] %s i%s %s/%s/%s %s\n",
+                            iface->d_name, vals[0], vals[1], vals[2], vals[3], value);
+            }
+            closedir(sub);
+        }
+        print_usb_descriptors(entry->d_name, base);
+    }
+    closedir(dir);
+}
+
+static void print_usb_kernel_log(void)
+{
+    char *buf = malloc(262144);
+    if (!buf) {
+        dual_printf("[USB] kernel log allocation failed\n");
+        return;
+    }
+    int n = klogctl(3, buf, 262143);
+    if (n <= 0) {
+        report_only_printf("[K] kernel log unavailable\n");
+        free(buf);
+        return;
+    }
+    buf[n] = '\0';
+    report_only_printf("[K] matching kernel log lines:\n");
+    char *save = NULL;
+    for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        if (contains_case(line, "usb") || contains_case(line, "cdc_acm") ||
+            contains_case(line, "option") || contains_case(line, "ehci") ||
+            contains_case(line, "ohci")) {
+            report_only_printf("[K] %s\n", line);
+        }
+    }
+    free(buf);
+}
+
+static void report_qy8_usb(void)
+{
+    int found = wait_usb_devices(10);
+    print_usb_inventory(1);
+    sleep(1);
+    print_usb_inventory(0);
+    int downstream = count_usb_devices() > 0;
+    if (downstream)
+        found = 1;
+    sleep(1);
+    print_usb_kernel_log();
+    dual_printf("[USB] downstream=%s wait=%s\n",
+                downstream ? "yes" : "no",
+                found ? "enumerated" : "timeout");
+}
+
+static void report_qy8_sdhi(void)
+{
+    const char *device = "/sys/bus/platform/devices/ffe4c000.mmc";
+    DIR *dir = opendir("/sys/bus/platform/drivers");
+    if (!dir) {
+        dual_printf("[USB] SDHI platform driver list unavailable: %d\n", errno);
+    } else {
+        struct dirent *entry;
+        int found = 0;
+        while ((entry = readdir(dir))) {
+            if (contains_case(entry->d_name, "sdhi")) {
+                dual_printf("[USB] SDHI platform driver: %s\n", entry->d_name);
+                found = 1;
+            }
+        }
+        if (!found)
+            dual_printf("[USB] no SDHI platform driver registered\n");
+        closedir(dir);
+    }
+
+    char target[512];
+    ssize_t n = readlink("/sys/bus/platform/devices/ffe4c000.mmc/driver",
+                         target, sizeof(target) - 1);
+    if (n < 0) {
+        dual_printf("[USB] SDHI0 driver binding: none (errno=%d)\n", errno);
+    } else {
+        target[n] = '\0';
+        const char *name = strrchr(target, '/');
+        dual_printf("[USB] SDHI0 driver binding: %s\n", name ? name + 1 : target);
+    }
+
+    char path[512];
+    snprintf(path, sizeof(path), "%s/waiting_for_supplier", device);
+    FILE *waiting = fopen(path, "r");
+    if (!waiting) {
+        dual_printf("[USB] SDHI0 waiting_for_supplier unavailable: %d\n", errno);
+    } else {
+        char value[64] = { 0 };
+        if (fgets(value, sizeof(value), waiting))
+            dual_printf("[USB] SDHI0 waiting_for_supplier: %s", value);
+        else
+            dual_printf("[USB] SDHI0 waiting_for_supplier: empty\n");
+        fclose(waiting);
+    }
+
+    dir = opendir(device);
+    if (dir) {
+        struct dirent *entry;
+        while ((entry = readdir(dir))) {
+            if (strncmp(entry->d_name, "supplier:", 9) != 0)
+                continue;
+            snprintf(path, sizeof(path), "%s/%s", device, entry->d_name);
+            n = readlink(path, target, sizeof(target) - 1);
+            if (n < 0) {
+                dual_printf("[USB] SDHI0 %s: unavailable (%d)\n", entry->d_name, errno);
+                continue;
+            }
+            target[n] = '\0';
+            dual_printf("[USB] SDHI0 %s -> %s\n", entry->d_name, target);
+        }
+        closedir(dir);
+    }
+
+    FILE *deferred = fopen("/sys/kernel/debug/devices_deferred", "r");
+    if (!deferred) {
+        report_only_printf("[K] deferred-probe diagnostics unavailable: %d\n", errno);
+        return;
+    }
+    char line[512];
+    int found = 0;
+    while (fgets(line, sizeof(line), deferred)) {
+        if (strstr(line, "ffe4c000.mmc")) {
+            report_only_printf("[K] deferred SDHI0: %s", line);
+            found = 1;
+        }
+    }
+    fclose(deferred);
+    if (!found)
+        report_only_printf("[K] SDHI0 absent from devices_deferred\n");
+}
+
+static void copy_report_to_serial(void)
+{
+    if (report_fd < 0 || serial_fd < 0)
+        return;
+    fsync(report_fd);
+    if (lseek(report_fd, 0, SEEK_SET) < 0)
+        return;
+    char buf[512];
+    ssize_t n;
+    while ((n = read(report_fd, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t written = write(serial_fd, buf + off, (size_t)(n - off));
+            if (written < 0) {
+                if (errno == EINTR)
+                    continue;
+                return;
+            }
+            off += written;
+        }
+    }
+}
+
+static int fat_volume_is_hulinux(const char *device)
+{
+    unsigned char boot[512];
+    int fd = open(device, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    ssize_t n = pread(fd, boot, sizeof(boot), 0);
+    close(fd);
+    if (n != (ssize_t)sizeof(boot) || boot[510] != 0x55 || boot[511] != 0xaa)
+        return 0;
+    if (boot[11] != 0x00 || boot[12] != 0x02)
+        return 0;
+    return !memcmp(boot + 71, "HULINUX     ", 11);
+}
+
+static int copy_usb_report_to_hulinux(void)
+{
+    DIR *dir = opendir("/dev");
+    if (!dir) {
+        dual_printf("[USB] HULINUX scan cannot open /dev: %d\n", errno);
+        return -1;
+    }
+
+    char device[512] = {0};
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (strncmp(entry->d_name, "mmcblk", 6) || !strstr(entry->d_name, "p"))
+            continue;
+        char candidate[512];
+        snprintf(candidate, sizeof(candidate), "/dev/%s", entry->d_name);
+        if (fat_volume_is_hulinux(candidate)) {
+            snprintf(device, sizeof(device), "%s", candidate);
+            break;
+        }
+    }
+    closedir(dir);
+    if (!device[0]) {
+        dual_printf("[USB] HULINUX FAT volume not found\n");
+        return -1;
+    }
+
+    if (mkdir("/mnt", 0755) < 0 && errno != EEXIST) {
+        dual_printf("[USB] HULINUX mkdir /mnt failed: %d\n", errno);
+        return -1;
+    }
+    if (mkdir("/mnt/hulinux", 0755) < 0 && errno != EEXIST) {
+        dual_printf("[USB] HULINUX mkdir failed: %d\n", errno);
+        return -1;
+    }
+    if (mount(device, "/mnt/hulinux", "vfat", 0, "utf8") < 0) {
+        dual_printf("[USB] HULINUX mount %s failed: %d\n", device, errno);
+        return -1;
+    }
+
+    char target[256] = {0};
+    unsigned int run;
+    for (run = 1; run < 1000000; run++) {
+        snprintf(target, sizeof(target), "/mnt/hulinux/usb-report-%06u.txt", run);
+        if (access(target, F_OK) < 0 && errno == ENOENT)
+            break;
+    }
+    int result = -1;
+    int in = open("/tmp/usb-report.txt", O_RDONLY | O_CLOEXEC);
+    int out = run < 1000000 ? open(target, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644) : -1;
+    if (in < 0 || out < 0) {
+        dual_printf("[USB] HULINUX report copy open failed: %d\n", errno);
+    } else {
+        char buf[4096];
+        ssize_t n;
+        result = 0;
+        while ((n = read(in, buf, sizeof(buf))) > 0) {
+            ssize_t off = 0;
+            while (off < n) {
+                ssize_t written = write(out, buf + off, (size_t)(n - off));
+                if (written < 0 && errno == EINTR)
+                    continue;
+                if (written <= 0) {
+                    result = -1;
+                    break;
+                }
+                off += written;
+            }
+            if (result < 0)
+                break;
+        }
+        if (n < 0 || fsync(out) < 0)
+            result = -1;
+    }
+    if (in >= 0)
+        close(in);
+    if (out >= 0)
+        close(out);
+    sync();
+    if (umount("/mnt/hulinux") < 0) {
+        dual_printf("[USB] HULINUX umount failed: %d\n", errno);
+        return -1;
+    }
+    if (result == 0)
+        dual_printf("[USB] report saved: usb-report-%06u.txt (run %u)\n", run, run);
+    else
+        dual_printf("[USB] report copy failed\n");
+    return result;
 }
 
 #endif
@@ -152,6 +941,10 @@ int main(int argc, char *argv[])
     mount("proc", "/proc", "proc", 0, NULL);
     mount("sysfs", "/sys", "sysfs", 0, NULL);
     mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+#if defined(__arm__)
+    mkdir("/sys/kernel/debug", 0755);
+    mount("debugfs", "/sys/kernel/debug", "debugfs", 0, NULL);
+#endif
 
     /* Start with the framebuffer console; QY7 switches all stdio to SCIF6. */
     int cons = open("/dev/console", O_RDWR);
@@ -240,56 +1033,40 @@ int main(int argc, char *argv[])
     init_mark("init: banner written to ttySC0\n");
 
 #elif defined(__arm__)
-    /* Clear fbcon screen */
-    printf("\033[2J\033[H");
+    struct sigaction shutdown_sa;
+    memset(&shutdown_sa, 0, sizeof(shutdown_sa));
+    shutdown_sa.sa_handler = init_signal_handler;
+    sigemptyset(&shutdown_sa.sa_mask);
+    sigaction(SIGUSR1, &shutdown_sa, NULL);
 
-    printf("\n");
-    printf("=================================================================\n");
-    printf("   Clarion QY8652NB / Nissan Leaf ZE1\n");
-    printf("   Linux kernel v6.6 LTS (Bare Metal)\n");
-    printf("   CPU: Renesas R-Car M1A (R8A7778), ARM Cortex-A9\n");
-    printf("   Display: 800x480 RGB565 via SimpleFB @ 0x10119400\n");
-    printf("   Console: tty0 (screen) + ttySC0 (SCIF3, kernel log)\n");
-    printf("=================================================================\n\n");
+    screen_fd = open("/dev/tty0", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+    serial_fd = open("/dev/ttySC0", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+    report_fd = open("/tmp/usb-report.txt",
+                     O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 
-    uint16_t bctl = 0;
-    if (read_bctl_dipsw(&bctl) == 0) {
-        printf("[INIT] DIPSW=%u (PA 0x%08x = 0x%04x)\n", bctl & 7, BCTL_BASE + BCTL_DIPSW, bctl);
-    } else {
-        printf("[INIT] DIPSW: /dev/mem read failed\n");
+    init_qy8_usb_phy();
+    report_qy8_usb();
+    report_qy8_sdhi();
+    copy_report_to_serial();
+    if (report_fd >= 0) {
+        close(report_fd);
+        report_fd = -1;
     }
-
-    FILE *f = fopen("/proc/version", "r");
-    if (f) {
-        char buf[256];
-        if (fgets(buf, sizeof(buf), f)) {
-            printf("[INIT] Kernel version: %s", buf);
-        }
-        fclose(f);
-    }
-
-    f = fopen("/proc/meminfo", "r");
-    if (f) {
-        char buf[128];
-        int count = 0;
-        while (fgets(buf, sizeof(buf), f) && count++ < 3) {
-            printf("[INIT] %s", buf);
-        }
-        fclose(f);
-    }
-
-    printf("\n[INIT] Starting interactive shell loop...\n");
-    fflush(stdout);
+    copy_usb_report_to_hulinux();
+    dprintf(screen_fd, "full log: /tmp/usb-report.txt\n");
 #endif
 
     /* Setup environment for BusyBox shell */
     setenv("HOME", "/", 1);
+    setenv("PATH", "/sbin:/bin", 1);
     setenv("TERM", "linux", 1);
     setenv("PS1", "/ # ", 1);
 
     /* Infinite shell respawn loop on the selected console. */
     while (1) {
 #if defined(__sh__)
+        handle_power_action();
+#elif defined(__arm__)
         handle_power_action();
 #endif
         if (access("/bin/sh", X_OK) == 0) {
@@ -307,6 +1084,19 @@ int main(int argc, char *argv[])
                         close(ctty);
                     }
                 }
+#elif defined(__arm__)
+                if (setsid() >= 0) {
+                    int ctty = open("/dev/tty0", O_RDWR);
+                    if (ctty >= 0) {
+                        if (ioctl(ctty, TIOCSCTTY, 0) == 0) {
+                            dup2(ctty, STDIN_FILENO);
+                            dup2(ctty, STDOUT_FILENO);
+                            dup2(ctty, STDERR_FILENO);
+                        }
+                        if (ctty > STDERR_FILENO)
+                            close(ctty);
+                    }
+                }
 #endif
                 char *shell_args[] = { "/bin/sh", NULL };
                 execv("/bin/sh", shell_args);
@@ -319,6 +1109,8 @@ int main(int argc, char *argv[])
                     waited = waitpid(pid, &status, 0);
                     if (waited < 0 && errno == EINTR) {
 #if defined(__sh__)
+                        handle_power_action();
+#elif defined(__arm__)
                         handle_power_action();
 #endif
                     }

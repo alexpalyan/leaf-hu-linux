@@ -51,12 +51,20 @@
 		};
 	};
 
+	sdhi0_vcc: regulator-sdhi0-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "sdhi0-3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+	};
+
 	chosen {
 		#address-cells = <1>;
 		#size-cells = <1>;
 		ranges;
 
-		bootargs = "console=ttySC0,115200 console=tty0 clk_ignore_unused ignore_loglevel";
+		bootargs = "console=ttySC0,115200 console=tty0 fbcon=font:SUN12x22 clk_ignore_unused ignore_loglevel";
 
 		framebuffer0: framebuffer@10119400 {
 			compatible = "simple-framebuffer";
@@ -107,6 +115,21 @@
 			status = "okay";
 		};
 
+		hpb_dmac: dma-controller@ffc08000 {
+			compatible = "renesas,rcar-hpb-dmac-r8a7778";
+			reg = <0xffc08000 0x1000>,
+			      <0xffc09000 0x170>,
+			      <0xffc00300 0x4>,
+			      <0xffc00400 0x4>;
+			reg-names = "channels", "common", "async-reset", "async-mode";
+			interrupt-parent = <&gic>;
+			interrupts = <0 94 4>;
+			interrupt-names = "channel21";
+			#dma-cells = <1>;
+			dma-controller;
+			status = "okay";
+		};
+
 		sdhi0: mmc@ffe4c000 {
 			compatible = "renesas,sdhi-r8a7778", "renesas,rcar-gen1-sdhi";
 			reg = <0xffe4c000 0x100>;
@@ -114,7 +137,13 @@
 			interrupts = <0 87 4>;
 			clocks = <&p_clk>;
 			clock-names = "core";
-			status = "disabled";
+			dmas = <&hpb_dmac 0>, <&hpb_dmac 1>;
+			dma-names = "tx", "rx";
+			vmmc-supply = <&sdhi0_vcc>;
+			vqmmc-supply = <&sdhi0_vcc>;
+			bus-width = <4>;
+			non-removable;
+			status = "okay";
 		};
 
 		/* QY8 EHCI and OHCI share the demultiplexed GIC SPI 44 line. */
