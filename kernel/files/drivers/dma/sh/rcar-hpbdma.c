@@ -47,12 +47,16 @@
 #define HPB_DMAE_DCMDR_DMEN	BIT(0)
 #define HPB_DMAE_DSTPR_DMSTP	BIT(0)
 #define HPB_DMAE_DSTSR_DMSTS	BIT(0)
+#define HPB_DMAE_DCR_DMDL	BIT(5)
+#define HPB_DMAE_DCR_SMDL	BIT(13)
 
 #define HPB_DMA_TCR_MAX		0x01000000
 #define HPB_DMAE_SDHI0_CH	21
 #define HPB_DMAE_SDHI0_TX_PORT	0x000c
 #define HPB_DMAE_SDHI0_RX_PORT	0x0d00
-#define HPB_DMAE_SDHI0_ADDR	0xffe4c030
+#define HPB_DMAE_SDHI0_DMA_ADDR	0xffe4c030
+/* WinCE's QY8 trace writes 0xd5d00030; hardware semantics are unknown. */
+#define HPB_DMAE_SDHI0_MODULE_ADDR	0xd5d00030
 #define HPB_DMAE_SDHI0_ASYNC_RESET	BIT(1)
 #define HPB_DMAE_SDHI0_ASYNC_MULTI	BIT(1)
 
@@ -72,6 +76,7 @@ struct hpb_dmae_request {
 	unsigned int request_id;
 	unsigned int dma_ch;
 	dma_addr_t addr;
+	dma_addr_t module_addr;
 	u32 dptr;
 	u32 async_reset;
 	u32 async_mode_mask;
@@ -137,7 +142,8 @@ static const struct hpb_dmae_request r8a7778_sdhi0_requests[] = {
 	{
 		.request_id = HPB_DMAE_SDHI_TX,
 		.dma_ch = HPB_DMAE_SDHI0_CH,
-		.addr = HPB_DMAE_SDHI0_ADDR,
+		.addr = HPB_DMAE_SDHI0_DMA_ADDR,
+		.module_addr = HPB_DMAE_SDHI0_MODULE_ADDR,
 		.dptr = HPB_DMAE_SDHI0_TX_PORT,
 		.async_reset = HPB_DMAE_SDHI0_ASYNC_RESET,
 		.async_mode_mask = BIT(1),
@@ -147,7 +153,8 @@ static const struct hpb_dmae_request r8a7778_sdhi0_requests[] = {
 	{
 		.request_id = HPB_DMAE_SDHI_RX,
 		.dma_ch = HPB_DMAE_SDHI0_CH,
-		.addr = HPB_DMAE_SDHI0_ADDR,
+		.addr = HPB_DMAE_SDHI0_DMA_ADDR,
+		.module_addr = HPB_DMAE_SDHI0_MODULE_ADDR,
 		.dptr = HPB_DMAE_SDHI0_RX_PORT,
 		.async_reset = HPB_DMAE_SDHI0_ASYNC_RESET,
 		.async_mode_mask = BIT(1),
@@ -304,6 +311,13 @@ static int hpb_dmae_desc_setup(struct shdma_chan *schan,
 	desc->hw.dar = dst;
 	desc->hw.tcr = *len;
 	desc->hw.dcr = chan->transfer_dcr;
+	/* Keep the DMAengine slave address physical, but use WinCE's module-side
+	 * SDHI address in the HPB descriptor as observed in the QY8 trace.
+	 */
+	if (desc->hw.dcr & HPB_DMAE_DCR_SMDL)
+		desc->hw.sar = chan->request->module_addr;
+	if (desc->hw.dcr & HPB_DMAE_DCR_DMDL)
+		desc->hw.dar = chan->request->module_addr;
 	desc->plane_idx = 0;
 	desc->preloaded = chan->setup_first;
 	if (desc->preloaded) {
