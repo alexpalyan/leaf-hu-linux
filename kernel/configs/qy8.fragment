@@ -60,6 +60,8 @@ CONFIG_MMC_SDHI=y
 # SDHI reuses the TMIO MMC core.
 CONFIG_MMC_TMIO_CORE=y
 # HPB-DMAC provider used by SDHI0 for both data directions.
+# SH_DMAE_BASE requires COMPILE_TEST outside SUPERH; without it the ARM
+# build leaves shdma_chan_filter unresolved, although ARCH_RENESAS enables HPB.
 CONFIG_COMPILE_TEST=y
 CONFIG_DMADEVICES=y
 CONFIG_SH_DMAE_BASE=y
@@ -67,10 +69,6 @@ CONFIG_RCAR_HPB_DMAE=y
 # Fixed 3.3 V SD card supply for MMC OCR detection.
 CONFIG_REGULATOR=y
 CONFIG_REGULATOR_FIXED_VOLTAGE=y
-# Temporary for SDHI bring-up: enables dynamic driver diagnostics.
-CONFIG_DYNAMIC_DEBUG=y
-# Temporary for SDHI bring-up: exposes devices_deferred in debugfs.
-CONFIG_DEBUG_FS=y
 # FAT32/VFAT filesystem and ASCII-compatible FAT filename code pages.
 CONFIG_FAT_FS=y
 CONFIG_VFAT_FS=y

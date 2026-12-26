@@ -18,6 +18,7 @@
 #include <stdarg.h>
 #if defined(__arm__)
 #include <dirent.h>
+#include <time.h>
 #endif
 #if defined(__sh__)
 static volatile sig_atomic_t power_action;
@@ -133,6 +134,8 @@ static int read_qy7_dipsw(uint16_t *raw, uint8_t *val)
 #define QY8_NOR_ID_MANUF      0x0089u
 #define QY8_NOR_ID_DEVICE     0x227eu
 #define QY8_WDT_BASE          0xffcc0000u
+#define QY8_NOR_ERASE_TIMEOUT_SEC 10
+#define QY8_NOR_PROGRAM_TIMEOUT_SEC 1
 
 enum qy8_nor_clear_result {
     QY8_NOR_CLEAR_OK,
@@ -157,9 +160,27 @@ static void qy8_nor_write_buffer_abort_reset(volatile uint16_t *flash)
     flash[QY8_NOR_UNLOCK0 / 2] = 0x00f0;
 }
 
+static int qy8_nor_timeout_expired(const struct timespec *start,
+                                   time_t timeout_sec)
+{
+    struct timespec now;
+    time_t elapsed;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return 1;
+
+    elapsed = now.tv_sec - start->tv_sec;
+    if (elapsed > timeout_sec)
+        return 1;
+    if (elapsed < timeout_sec)
+        return 0;
+    return now.tv_nsec >= start->tv_nsec;
+}
+
 static enum qy8_nor_clear_result qy8_clear_bmf(void)
 {
     int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
+    struct timespec timeout_start;
     if (fd < 0) {
         dual_printf("[shutdown] /dev/mem open failed: %d\n", errno);
         return QY8_NOR_CLEAR_NOT_WRITTEN;
@@ -243,8 +264,16 @@ static enum qy8_nor_clear_result qy8_clear_bmf(void)
     qy8_nor_unlock(flash);
     nor[0] = 0x0030;
 
+    if (clock_gettime(CLOCK_MONOTONIC, &timeout_start) != 0) {
+        dual_printf("[shutdown] monotonic clock failed during erase: %d\n",
+                    errno);
+        nor[0] = 0x00f0;
+        munmap((void *)flash, flash_map_size);
+        return QY8_NOR_CLEAR_ERASE_FAILED;
+    }
+
     int erased = 0;
-    for (unsigned int i = 0; i < 1000000; i++) {
+    for (;;) {
         uint16_t first = nor[0];
         uint16_t second = nor[0];
         if (first & 0x0020) { /* DQ5: confirm timeout/error with one more read. */
@@ -258,6 +287,9 @@ static enum qy8_nor_clear_result qy8_clear_bmf(void)
             erased = 1;
             break;
         }
+        if (qy8_nor_timeout_expired(&timeout_start,
+                                    QY8_NOR_ERASE_TIMEOUT_SEC))
+            break;
         usleep(1);
     }
     nor[0] = 0x00f0;
@@ -284,9 +316,17 @@ static enum qy8_nor_clear_result qy8_clear_bmf(void)
         nor[i] = write_buffer[i];
     nor[0] = 0x0029;
 
+    if (clock_gettime(CLOCK_MONOTONIC, &timeout_start) != 0) {
+        dual_printf("[shutdown] monotonic clock failed during programming: %d\n",
+                    errno);
+        qy8_nor_write_buffer_abort_reset(flash);
+        munmap((void *)flash, flash_map_size);
+        return QY8_NOR_CLEAR_SECTOR_ERASED;
+    }
+
     int programmed = 0;
     volatile uint16_t *last_word = nor + QY8_NOR_WRITE_BYTES / 2 - 1;
-    for (unsigned int i = 0; i < 1000000; i++) {
+    for (;;) {
         uint16_t first = *last_word;
         uint16_t second = *last_word;
         if (first & 0x0020) {
@@ -301,6 +341,9 @@ static enum qy8_nor_clear_result qy8_clear_bmf(void)
             programmed = 1;
             break;
         }
+        if (qy8_nor_timeout_expired(&timeout_start,
+                                    QY8_NOR_PROGRAM_TIMEOUT_SEC))
+            break;
         usleep(1);
     }
     if (!programmed) {

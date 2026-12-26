@@ -293,6 +293,28 @@ static dma_addr_t hpb_dmae_slave_addr(struct shdma_chan *schan)
 	return to_chan(schan)->slave_addr;
 }
 
+static void hpb_dmae_setup_desc(struct hpb_dmae_chan *chan,
+				struct hpb_desc *desc)
+{
+	struct hpb_dmae_device *hpbdev = to_dev(&chan->shdma_chan);
+
+	chan->xmit_shift =
+		(desc->hw.dcr == HPB_DMAE_DCR_SDHI_TX_MULTI ||
+		 desc->hw.dcr == HPB_DMAE_DCR_SDHI_RX_MULTI) ? 2 : 1;
+	hpb_dmae_chan_write(chan, HPB_DMAE_DPTR, chan->request->dptr);
+	hpb_dmae_chan_write(chan, HPB_DMAE_DSTPR, HPB_DMAE_DSTPR_DMSTP);
+	hpb_dmae_async_reset(hpbdev, chan->request->async_reset);
+	hpb_dmae_chan_write(chan, HPB_DMAE_DSAR0, desc->hw.sar);
+	hpb_dmae_chan_write(chan, HPB_DMAE_DDAR0, desc->hw.dar);
+	hpb_dmae_chan_write(chan, HPB_DMAE_DTCR0,
+			    desc->hw.tcr >> chan->xmit_shift);
+	/* WinCE sets ASYNCMDR bit 1 for the multi-block DCRs only. */
+	hpb_dmae_set_async_mode(hpbdev, chan->request->async_mode_mask,
+				(desc->hw.dcr == chan->request->dcr_multi) ?
+				HPB_DMAE_SDHI0_ASYNC_MULTI : 0);
+	hpb_dmae_chan_write(chan, HPB_DMAE_DCR, desc->hw.dcr);
+}
+
 static int hpb_dmae_desc_setup(struct shdma_chan *schan,
 			       struct shdma_desc *sdesc,
 			       dma_addr_t src, dma_addr_t dst, size_t *len)
@@ -310,26 +332,8 @@ static int hpb_dmae_desc_setup(struct shdma_chan *schan,
 	desc->plane_idx = 0;
 	desc->preloaded = chan->setup_first;
 	if (desc->preloaded) {
-		struct hpb_dmae_device *hpbdev = to_dev(schan);
-
 		chan->setup_first = false;
-		chan->xmit_shift =
-			(desc->hw.dcr == HPB_DMAE_DCR_SDHI_TX_MULTI ||
-			 desc->hw.dcr == HPB_DMAE_DCR_SDHI_RX_MULTI) ? 2 : 1;
-		hpb_dmae_chan_write(chan, HPB_DMAE_DPTR, chan->request->dptr);
-		hpb_dmae_chan_write(chan, HPB_DMAE_DSTPR,
-				    HPB_DMAE_DSTPR_DMSTP);
-		hpb_dmae_async_reset(hpbdev, chan->request->async_reset);
-		hpb_dmae_chan_write(chan, HPB_DMAE_DSAR0, desc->hw.sar);
-		hpb_dmae_chan_write(chan, HPB_DMAE_DDAR0, desc->hw.dar);
-		hpb_dmae_chan_write(chan, HPB_DMAE_DTCR0,
-				    desc->hw.tcr >> chan->xmit_shift);
-		/* WinCE sets ASYNCMDR bit 1 for the multi-block DCRs only. */
-		hpb_dmae_set_async_mode(hpbdev,
-					chan->request->async_mode_mask,
-					(desc->hw.dcr == chan->request->dcr_multi) ?
-					HPB_DMAE_SDHI0_ASYNC_MULTI : 0);
-		hpb_dmae_chan_write(chan, HPB_DMAE_DCR, desc->hw.dcr);
+		hpb_dmae_setup_desc(chan, desc);
 	}
 
 	return 0;
@@ -362,24 +366,8 @@ static void hpb_dmae_start_xfer(struct shdma_chan *schan,
 	hpbdev->active_chan = chan;
 	spin_unlock_irqrestore(&hpbdev->arb_lock, flags);
 
-	if (!desc->preloaded) {
-		hpb_dmae_chan_write(chan, HPB_DMAE_DPTR, chan->request->dptr);
-		hpb_dmae_chan_write(chan, HPB_DMAE_DSTPR,
-				    HPB_DMAE_DSTPR_DMSTP);
-		hpb_dmae_async_reset(hpbdev, chan->request->async_reset);
-		chan->xmit_shift =
-			(desc->hw.dcr == HPB_DMAE_DCR_SDHI_TX_MULTI ||
-			 desc->hw.dcr == HPB_DMAE_DCR_SDHI_RX_MULTI) ? 2 : 1;
-		hpb_dmae_chan_write(chan, HPB_DMAE_DSAR0, desc->hw.sar);
-		hpb_dmae_chan_write(chan, HPB_DMAE_DDAR0, desc->hw.dar);
-		hpb_dmae_chan_write(chan, HPB_DMAE_DTCR0,
-				    desc->hw.tcr >> chan->xmit_shift);
-		hpb_dmae_set_async_mode(hpbdev,
-					chan->request->async_mode_mask,
-					(desc->hw.dcr == chan->request->dcr_multi) ?
-					HPB_DMAE_SDHI0_ASYNC_MULTI : 0);
-		hpb_dmae_chan_write(chan, HPB_DMAE_DCR, desc->hw.dcr);
-	}
+	if (!desc->preloaded)
+		hpb_dmae_setup_desc(chan, desc);
 	hpb_dmae_chan_write(chan, HPB_DMAE_DCMDR, HPB_DMAE_DCMDR_DMEN);
 }
 
@@ -588,7 +576,23 @@ hpb_dmae_prep_slave_sg(struct dma_chan *dma_chan, struct scatterlist *sgl,
 
 static void hpb_dmae_halt_device(struct hpb_dmae_device *hpbdev)
 {
-	iowrite32(HPB_DMAE_DCMDR_DQSPD, hpbdev->chan_reg + HPB_DMAE_DCMDR);
+	unsigned int i, j;
+
+	for (i = 0; i < hpbdev->of_data->num_requests; i++) {
+		const struct hpb_dmae_request *request =
+			&hpbdev->of_data->requests[i];
+
+		for (j = 0; j < i; j++) {
+			if (hpbdev->of_data->requests[j].dma_ch == request->dma_ch)
+				break;
+		}
+		if (j < i)
+			continue;
+
+		iowrite32(HPB_DMAE_DCMDR_DQSPD,
+			  hpbdev->chan_reg + HPB_DMAE_CHAN(request->dma_ch) +
+			  HPB_DMAE_DCMDR);
+	}
 }
 
 static int hpb_dmae_chan_probe(struct hpb_dmae_device *hpbdev,
