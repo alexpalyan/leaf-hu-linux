@@ -245,6 +245,7 @@ build_qy8() {
                tail tar test touch tr true umount uname uniq uptime vi wc which whoami; do
         ln -sf busybox "${INITRAMFS_ROOT}/bin/${app}"
     done
+    install -m 755 /src/initramfs/shutdown "${INITRAMFS_ROOT}/sbin/shutdown"
 
     echo "[CONTAINER] Compiling QY8 /init..."
     arm-linux-gnueabihf-gcc -O2 -static -Wall /src/initramfs/init.c -o "${INITRAMFS_ROOT}/init"

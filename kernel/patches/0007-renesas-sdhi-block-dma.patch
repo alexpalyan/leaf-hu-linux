@@ -1,0 +1,10 @@
+--- a/drivers/mmc/host/renesas_sdhi_sys_dmac.c
++++ b/drivers/mmc/host/renesas_sdhi_sys_dmac.c
+@@ -174,0 +175,3 @@
++	if (host->data->blksz != 512)
++		return;
++
+@@ -249,0 +253,3 @@
++	if (host->data->blksz != 512)
++		return;
++
