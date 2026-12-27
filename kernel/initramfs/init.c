@@ -19,6 +19,7 @@
 #if defined(__arm__)
 #include <dirent.h>
 #include <time.h>
+#include <sys/syscall.h>
 #endif
 #if defined(__sh__)
 static volatile sig_atomic_t power_action;
@@ -449,6 +450,233 @@ static int screen_fd = -1;
 static int serial_fd = -1;
 static int report_fd = -1;
 
+static volatile uint32_t *map_mmio_page(uint32_t base, int *fd_out)
+{
+    int fd = open("/dev/mem", O_RDONLY | O_SYNC);
+    if (fd < 0)
+        return NULL;
+    uint32_t page = base & ~0xfffu;
+    void *map = mmap(NULL, 0x1000, PROT_READ, MAP_SHARED, fd, (off_t)page);
+    if (map == MAP_FAILED) {
+        close(fd);
+        return NULL;
+    }
+    *fd_out = fd;
+    return (volatile uint32_t *)((uint8_t *)map + (base & 0xfffu));
+}
+
+static void unmap_mmio_page(volatile uint32_t *regs, uint32_t base, int fd)
+{
+    if (regs)
+        munmap((void *)((uintptr_t)regs - (base & 0xfffu)), 0x1000);
+    if (fd >= 0)
+        close(fd);
+}
+
+static void report_qy8_registers(const char *when)
+{
+    static const uint32_t pfc_offsets[] = {
+        0x000, 0x004, 0x008, 0x00c, 0x010, 0x014,
+        0x020, 0x024, 0x028, 0x02c, 0x030, 0x034, 0x038, 0x03c,
+        0x040, 0x044, 0x048, 0x050, 0x054,
+        0x100, 0x104, 0x108, 0x10c, 0x110, 0x114,
+    };
+    int fd = -1;
+    volatile uint32_t *pfc = map_mmio_page(0xfffc0000, &fd);
+    if (!pfc) {
+        dual_printf("[REG] %s PFC read failed: %d\n", when, errno);
+    } else {
+        dual_printf("[REG] %s PFC", when);
+        for (size_t i = 0; i < sizeof(pfc_offsets) / sizeof(pfc_offsets[0]); i++)
+            dual_printf(" %08x=%08x", 0xfffc0000u + pfc_offsets[i],
+                        pfc[pfc_offsets[i] / 4]);
+        dual_printf("\n");
+        unmap_mmio_page(pfc, 0xfffc0000, fd);
+    }
+
+    for (unsigned int bank = 0; bank < 6; bank++) {
+        uint32_t base = 0xffc40000u + bank * 0x1000u;
+        fd = -1;
+        volatile uint32_t *gpio = map_mmio_page(base, &fd);
+        if (!gpio) {
+            dual_printf("[REG] %s GPIO%u read failed: %d\n", when, bank, errno);
+            continue;
+        }
+        dual_printf("[REG] %s GPIO%u INOUTSEL=%08x OUTDT=%08x INDT=%08x\n",
+                    when, bank, gpio[0x04 / 4], gpio[0x08 / 4], gpio[0x0c / 4]);
+        unmap_mmio_page(gpio, base, fd);
+    }
+
+    fd = -1;
+    volatile uint32_t *tmu = map_mmio_page(0xffd80000, &fd);
+    if (!tmu) {
+        dual_printf("[REG] %s TMU read failed: %d\n", when, errno);
+    } else {
+        dual_printf("[REG] %s TMU TSTR=%08x", when, tmu[0x04 / 4]);
+        for (unsigned int ch = 0; ch < 3; ch++) {
+            uint32_t off = 0x08u + ch * 0x0cu;
+            dual_printf(" CH%u(TCOR=%08x,TCNT=%08x,TCR=%08x)", ch,
+                        tmu[off / 4], tmu[(off + 4) / 4], tmu[(off + 8) / 4]);
+        }
+        dual_printf("\n");
+        unmap_mmio_page(tmu, 0xffd80000, fd);
+    }
+
+    fd = -1;
+    volatile uint32_t *cpg = map_mmio_page(0xffc80000, &fd);
+    if (!cpg) {
+        dual_printf("[REG] %s CPG read failed: %d\n", when, errno);
+    } else {
+        dual_printf("[REG] %s CPG FRQCRB=%08x FRQCRC=%08x FRQCRD=%08x\n",
+                    when, cpg[0x04 / 4], cpg[0x08 / 4], cpg[0x0c / 4]);
+        dual_printf("[REG] %s CPG MSTPCR0=%08x MSTPCR1=%08x MSTPCR3=%08x MSTPCR5=%08x\n",
+                    when, cpg[0x30 / 4], cpg[0x34 / 4], cpg[0x3c / 4], cpg[0x54 / 4]);
+        unmap_mmio_page(cpg, 0xffc80000, fd);
+    }
+
+    fd = -1;
+    volatile uint32_t *phy = map_mmio_page(QY8_USBPHY_BASE, &fd);
+    if (!phy) {
+        dual_printf("[REG] %s USBPHY read failed: %d\n", when, errno);
+    } else {
+        dual_printf("[REG] %s USBPHY PCTRL0=%08x PCTRL1=%08x USBST=%08x USBEH0=%08x USBOH0=%08x\n",
+                    when, phy[QY8_USBPCTRL0 / 4], phy[QY8_USBPCTRL1 / 4],
+                    phy[QY8_USBST / 4], phy[QY8_USBEH0 / 4], phy[QY8_USBOH0 / 4]);
+        unmap_mmio_page(phy, QY8_USBPHY_BASE, fd);
+    }
+
+    const uint32_t host_base[] = { 0xffe70000u, 0xffe70400u };
+    const char *host_name[] = { "EHCI", "OHCI" };
+    for (unsigned int host = 0; host < 2; host++) {
+        fd = -1;
+        volatile uint32_t *regs = map_mmio_page(host_base[host], &fd);
+        if (!regs) {
+            dual_printf("[REG] %s %s read failed: %d\n", when, host_name[host], errno);
+            continue;
+        }
+        dual_printf("[REG] %s %s", when, host_name[host]);
+        for (unsigned int i = 0; i < 16; i++)
+            dual_printf(" +%02x=%08x", i * 4, regs[i]);
+        dual_printf("\n");
+        unmap_mmio_page(regs, host_base[host], fd);
+    }
+}
+
+static uint64_t timespec_ns(const struct timespec *ts)
+{
+    return (uint64_t)ts->tv_sec * 1000000000ull + (uint64_t)ts->tv_nsec;
+}
+
+static void report_wait_result(const char *name, int result, int error,
+                               uint64_t start_ns, uint64_t end_ns)
+{
+    dual_printf("[TIME] %s result=%d errno=%d delta_mono_ns=%llu\n",
+                name, result, error,
+                (unsigned long long)(end_ns - start_ns));
+}
+
+static void report_wait_syscalls(void)
+{
+    struct timespec request = { .tv_sec = 1, .tv_nsec = 0 };
+    struct timespec remain;
+    struct timespec before, after;
+    int result, error;
+
+    clock_gettime(CLOCK_MONOTONIC, &before);
+    errno = 0;
+    result = (int)sleep(1);
+    error = errno;
+    clock_gettime(CLOCK_MONOTONIC, &after);
+    report_wait_result("libc sleep(1)", result, error,
+                       timespec_ns(&before), timespec_ns(&after));
+
+    clock_gettime(CLOCK_MONOTONIC, &before);
+    errno = 0;
+    result = nanosleep(&request, &remain);
+    error = errno;
+    clock_gettime(CLOCK_MONOTONIC, &after);
+    report_wait_result("libc nanosleep(1)", result, error,
+                       timespec_ns(&before), timespec_ns(&after));
+
+    clock_gettime(CLOCK_MONOTONIC, &before);
+    errno = 0;
+    result = clock_nanosleep(CLOCK_MONOTONIC, 0, &request, &remain);
+    error = errno;
+    clock_gettime(CLOCK_MONOTONIC, &after);
+    report_wait_result("libc clock_nanosleep(1)", result, error,
+                       timespec_ns(&before), timespec_ns(&after));
+
+#ifdef __NR_nanosleep
+    clock_gettime(CLOCK_MONOTONIC, &before);
+    errno = 0;
+    result = syscall(__NR_nanosleep, &request, &remain);
+    error = errno;
+    clock_gettime(CLOCK_MONOTONIC, &after);
+    report_wait_result("syscall __NR_nanosleep(1)", result, error,
+                       timespec_ns(&before), timespec_ns(&after));
+#else
+    dual_printf("[TIME] __NR_nanosleep is not defined by target headers\n");
+#endif
+
+#ifdef __NR_clock_nanosleep_time64
+    struct { int64_t tv_sec; int64_t tv_nsec; } request64 = { 1, 0 }, remain64;
+    clock_gettime(CLOCK_MONOTONIC, &before);
+    errno = 0;
+    result = syscall(__NR_clock_nanosleep_time64, CLOCK_MONOTONIC, 0,
+                     &request64, &remain64);
+    error = errno;
+    clock_gettime(CLOCK_MONOTONIC, &after);
+    report_wait_result("syscall __NR_clock_nanosleep_time64(1)", result, error,
+                       timespec_ns(&before), timespec_ns(&after));
+#else
+    dual_printf("[TIME] __NR_clock_nanosleep_time64 is not defined by target headers\n");
+#endif
+}
+
+static void report_tmu_clock_probe(void)
+{
+    int fd = -1;
+    volatile uint32_t *tmu = map_mmio_page(0xffd80000, &fd);
+    if (!tmu) {
+        dual_printf("[TIME] TMU ch1 probe unavailable: %d\n", errno);
+        return;
+    }
+
+    report_wait_syscalls();
+
+    struct timespec mono0, mono1, real0, real1;
+    clock_gettime(CLOCK_MONOTONIC, &mono0);
+    clock_gettime(CLOCK_REALTIME, &real0);
+    uint32_t count0 = tmu[0x18 / 4];
+    struct timespec delay = { .tv_sec = 1, .tv_nsec = 0 };
+    int wait_result = 0;
+    while (nanosleep(&delay, &delay) < 0) {
+        if (errno != EINTR) {
+            wait_result = errno;
+            break;
+        }
+    }
+    clock_gettime(CLOCK_MONOTONIC, &mono1);
+    clock_gettime(CLOCK_REALTIME, &real1);
+    uint32_t count1 = tmu[0x18 / 4];
+
+    char date0[64] = "unknown", date1[64] = "unknown";
+    struct tm tm0, tm1;
+    if (localtime_r(&real0.tv_sec, &tm0))
+        strftime(date0, sizeof(date0), "%Y-%m-%dT%H:%M:%S%z", &tm0);
+    if (localtime_r(&real1.tv_sec, &tm1))
+        strftime(date1, sizeof(date1), "%Y-%m-%dT%H:%M:%S%z", &tm1);
+    dual_printf("[TIME] TMU ch1 sample1 date=%s.%09ld mono_ns=%llu TCNT=%08x\n",
+                date0, real0.tv_nsec, (unsigned long long)timespec_ns(&mono0), count0);
+    dual_printf("[TIME] TMU ch1 sample2 requested_sleep_ns=1000000000 date=%s.%09ld mono_ns=%llu TCNT=%08x delta_mono_ns=%llu delta_tcnt_down=%u\n",
+                date1, real1.tv_nsec, (unsigned long long)timespec_ns(&mono1), count1,
+                (unsigned long long)(timespec_ns(&mono1) - timespec_ns(&mono0)),
+                (uint32_t)(count0 - count1));
+    if (wait_result)
+        dual_printf("[TIME] one-second nanosleep failed: %d\n", wait_result);
+    unmap_mmio_page(tmu, 0xffd80000, fd);
+}
+
 static void report_only_printf(const char *fmt, ...)
 {
     va_list args;
@@ -829,19 +1057,33 @@ static void report_qy8_sdhi(void)
     FILE *deferred = fopen("/sys/kernel/debug/devices_deferred", "r");
     if (!deferred) {
         report_only_printf("[K] deferred-probe diagnostics unavailable: %d\n", errno);
+    } else {
+        char line[512];
+        int found = 0;
+        while (fgets(line, sizeof(line), deferred)) {
+            report_only_printf("[K] devices_deferred: %s", line);
+            if (strstr(line, "ffe4c000.mmc"))
+                found = 1;
+        }
+        fclose(deferred);
+        if (!found)
+            report_only_printf("[K] SDHI0 absent from devices_deferred\n");
+    }
+
+    FILE *dmesg = popen("dmesg | grep -i defer", "r");
+    if (!dmesg) {
+        report_only_printf("[K] dmesg deferred-filter failed: %d\n", errno);
         return;
     }
     char line[512];
-    int found = 0;
-    while (fgets(line, sizeof(line), deferred)) {
-        if (strstr(line, "ffe4c000.mmc")) {
-            report_only_printf("[K] deferred SDHI0: %s", line);
-            found = 1;
-        }
+    int found_log = 0;
+    while (fgets(line, sizeof(line), dmesg)) {
+        report_only_printf("[K] dmesg: %s", line);
+        found_log = 1;
     }
-    fclose(deferred);
-    if (!found)
-        report_only_printf("[K] SDHI0 absent from devices_deferred\n");
+    int status = pclose(dmesg);
+    if (!found_log)
+        report_only_printf("[K] dmesg has no defer matches (status=%d)\n", status);
 }
 
 static void copy_report_to_serial(void)
@@ -882,31 +1124,61 @@ static int fat_volume_is_hulinux(const char *device)
     return !memcmp(boot + 71, "HULINUX     ", 11);
 }
 
-static int copy_usb_report_to_hulinux(void)
+static int find_hulinux_partition(char *device, size_t device_size)
 {
     DIR *dir = opendir("/dev");
-    if (!dir) {
-        dual_printf("[USB] HULINUX scan cannot open /dev: %d\n", errno);
+    if (!dir)
         return -1;
-    }
-
-    char device[512] = {0};
     struct dirent *entry;
+    int found = 0;
     while ((entry = readdir(dir))) {
         if (strncmp(entry->d_name, "mmcblk", 6) || !strstr(entry->d_name, "p"))
             continue;
         char candidate[512];
         snprintf(candidate, sizeof(candidate), "/dev/%s", entry->d_name);
         if (fat_volume_is_hulinux(candidate)) {
-            snprintf(device, sizeof(device), "%s", candidate);
+            snprintf(device, device_size, "%s", candidate);
+            found = 1;
             break;
         }
     }
     closedir(dir);
-    if (!device[0]) {
-        dual_printf("[USB] HULINUX FAT volume not found\n");
-        return -1;
+    return found;
+}
+
+static int copy_usb_report_to_hulinux(void)
+{
+    char device[512] = {0};
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    uint64_t deadline = timespec_ns(&start) + 15000000000ull;
+    dual_printf("[USB] waiting for HULINUX partition (timeout=15s, CLOCK_MONOTONIC)\n");
+    while (1) {
+        int scan = find_hulinux_partition(device, sizeof(device));
+        if (scan < 0) {
+            dual_printf("[USB] HULINUX scan cannot open /dev: %d\n", errno);
+            return -1;
+        }
+        if (scan > 0)
+            break;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (timespec_ns(&now) >= deadline) {
+            dual_printf("[USB] HULINUX FAT volume not found (CLOCK_MONOTONIC timeout)\n");
+            return -1;
+        }
+        struct timespec delay = { .tv_sec = 0, .tv_nsec = 100000000 };
+        int sleep_result;
+        do {
+            sleep_result = nanosleep(&delay, &delay);
+        } while (sleep_result < 0 && errno == EINTR);
+        if (sleep_result < 0) {
+            dual_printf("[USB] HULINUX poll wait failed: %d\n", errno);
+            return -1;
+        }
     }
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    dual_printf("[USB] HULINUX found: %s after %llu ms\n", device,
+                (unsigned long long)((timespec_ns(&now) - timespec_ns(&start)) / 1000000ull));
 
     if (mkdir("/mnt", 0755) < 0 && errno != EEXIST) {
         dual_printf("[USB] HULINUX mkdir /mnt failed: %d\n", errno);
@@ -1087,15 +1359,18 @@ int main(int argc, char *argv[])
     report_fd = open("/tmp/usb-report.txt",
                      O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 
+    report_qy8_registers("before-phy");
+    report_tmu_clock_probe();
     init_qy8_usb_phy();
+    report_qy8_registers("after-phy");
     report_qy8_usb();
     report_qy8_sdhi();
     copy_report_to_serial();
+    copy_usb_report_to_hulinux();
     if (report_fd >= 0) {
         close(report_fd);
         report_fd = -1;
     }
-    copy_usb_report_to_hulinux();
     dprintf(screen_fd, "full log: /tmp/usb-report.txt\n");
 #endif
 

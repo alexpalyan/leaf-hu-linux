@@ -64,7 +64,7 @@
 		#size-cells = <1>;
 		ranges;
 
-		bootargs = "console=ttySC0,115200 console=tty0 fbcon=font:SUN12x22 clk_ignore_unused ignore_loglevel";
+		bootargs = "console=ttySC0,115200 console=tty0 fbcon=font:SUN12x22 clk_ignore_unused ignore_loglevel initcall_debug";
 
 		framebuffer0: framebuffer@10119400 {
 			compatible = "simple-framebuffer";
