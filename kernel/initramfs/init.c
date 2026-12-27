@@ -613,6 +613,9 @@ static void report_qy8_usb_phy_blocks(const char *when)
 {
     report_qy8_usb_phy_block(when, QY8_USBPHY_BASE, "PHY");
     report_qy8_usb_phy_block(when, 0xffe76000u, "HSQ");
+    report_qy8_usb_phy_block(when, 0xffe70000u, "EHCI");
+    report_qy8_usb_phy_block(when, 0xffe70400u, "OHCI");
+    report_qy8_usb_phy_block(when, 0xffe71800u, "USBMODE");
 }
 
 static uint64_t timespec_ns(const struct timespec *ts)
@@ -784,6 +787,7 @@ static int init_qy8_usb_phy(void)
                 status, ctl0_before);
 
     /* WinCE NK QY8652NB: USBCTL0 |= 0x80 precedes the PHY sequence. */
+    ctl0_before = regs[QY8_USBCTL0 / 4];
     regs[QY8_USBCTL0 / 4] = ctl0_before | 0x80u;
     dual_printf("[PHY] USBCTL0 RMW before=%08x after=%08x\n",
                 ctl0_before, regs[QY8_USBCTL0 / 4]);
@@ -796,6 +800,7 @@ static int init_qy8_usb_phy(void)
         return -1;
     }
     uint32_t mode_before = mode_reg[0];
+    dual_printf("[PHY] 0xffe71800 before=%08x\n", mode_before);
     mode_reg[0] = 0;
     dual_printf("[PHY] 0xffe71800 WinCE mode=4 write=00000000 before=%08x after=%08x\n",
                 mode_before, mode_reg[0]);
@@ -813,10 +818,14 @@ static int init_qy8_usb_phy(void)
     if (gpio4)
         unmap_mmio_page(gpio4, 0xffc44000u, gpio_fd);
 
+    uint32_t pctrl1_before = regs[QY8_USBPCTRL1 / 4];
     regs[QY8_USBPCTRL1 / 4] = QY8_PHY_ENB;
-    dual_printf("[PHY] PCTRL1 step1=%08x\n", regs[QY8_USBPCTRL1 / 4]);
+    dual_printf("[PHY] PCTRL1 step1 before=%08x after=%08x\n",
+                pctrl1_before, regs[QY8_USBPCTRL1 / 4]);
+    pctrl1_before = regs[QY8_USBPCTRL1 / 4];
     regs[QY8_USBPCTRL1 / 4] = QY8_PHY_ENB | QY8_PLL_ENB;
-    dual_printf("[PHY] PCTRL1 step2=%08x\n", regs[QY8_USBPCTRL1 / 4]);
+    dual_printf("[PHY] PCTRL1 step2 before=%08x after=%08x\n",
+                pctrl1_before, regs[QY8_USBPCTRL1 / 4]);
     int hsq_fd = -1;
     volatile uint32_t *hsq_map = map_mmio_page_rw(0xffe76000u, &hsq_fd);
     if (!hsq_map) {
@@ -825,11 +834,14 @@ static int init_qy8_usb_phy(void)
         return -1;
     }
     volatile uint32_t *hsq = hsq_map;
+    uint32_t hsqctl1_before = hsq[QY8_HSQCTL1 / 4];
     hsq[QY8_HSQCTL1 / 4] = hsqctl1_value;
+    dual_printf("[PHY] HSQCTL1 before=%08x write=%08x readback=%08x\n",
+                hsqctl1_before, hsqctl1_value, hsq[QY8_HSQCTL1 / 4]);
+    uint32_t hsqctl2_before = hsq[QY8_HSQCTL2 / 4];
     hsq[QY8_HSQCTL2 / 4] = hsqctl2_value;
-    dual_printf("[PHY] HSQCTL1 write=%08x readback=%08x HSQCTL2 write=%08x readback=%08x\n",
-                hsqctl1_value, hsq[QY8_HSQCTL1 / 4], hsqctl2_value,
-                hsq[QY8_HSQCTL2 / 4]);
+    dual_printf("[PHY] HSQCTL2 before=%08x write=%08x readback=%08x\n",
+                hsqctl2_before, hsqctl2_value, hsq[QY8_HSQCTL2 / 4]);
 
     unsigned int attempt;
     for (attempt = 0; attempt < 0x7a1200u; attempt++) {
@@ -847,21 +859,28 @@ static int init_qy8_usb_phy(void)
         return -2;
     }
 
+    pctrl1_before = regs[QY8_USBPCTRL1 / 4];
     regs[QY8_USBPCTRL1 / 4] = 7;
-    dual_printf("[PHY] PCTRL1 final=%08x\n", regs[QY8_USBPCTRL1 / 4]);
+    dual_printf("[PHY] PCTRL1 final before=%08x after=%08x\n",
+                pctrl1_before, regs[QY8_USBPCTRL1 / 4]);
     unmap_mmio_page(hsq_map, 0xffe76000u, hsq_fd);
     volatile uint32_t *ehci = (volatile uint32_t *)map;
+    uint32_t ehci_ipbuf_before = ehci[0x94 / 4];
     ehci[0x94 / 4] = 0x00ff0040u;
-    dual_printf("[PHY] EHCI IP internal buffer +0x94 write=00ff0040 readback=%08x\n",
-                ehci[0x94 / 4]);
+    dual_printf("[PHY] EHCI IP internal buffer +0x94 before=%08x write=00ff0040 readback=%08x\n",
+                ehci_ipbuf_before, ehci[0x94 / 4]);
+    uint32_t ehci_ipbuf_enable_before = ehci[0x9c / 4];
     ehci[0x9c / 4] = 1;
-    dual_printf("[PHY] EHCI IP internal buffer enable +0x9c write=00000001 readback=%08x\n",
-                ehci[0x9c / 4]);
+    dual_printf("[PHY] EHCI IP internal buffer enable +0x9c before=%08x write=00000001 readback=%08x\n",
+                ehci_ipbuf_enable_before, ehci[0x9c / 4]);
+    uint32_t usbeh0_before = regs[QY8_USBEH0 / 4];
     regs[QY8_USBEH0 / 4] = 0;
     uint32_t usbeh0 = regs[QY8_USBEH0 / 4];
+    dual_printf("[PHY] USBEH0 before=%08x after=%08x\n", usbeh0_before, usbeh0);
+    uint32_t usboh0_before = regs[QY8_USBOH0 / 4];
     regs[QY8_USBOH0 / 4] = 0;
-    dual_printf("[PHY] USBEH0=%08x USBOH0=%08x init OK\n",
-                usbeh0, regs[QY8_USBOH0 / 4]);
+    dual_printf("[PHY] USBOH0 before=%08x after=%08x init OK\n",
+                usboh0_before, regs[QY8_USBOH0 / 4]);
     munmap(map, 0x1000);
     return 0;
 }
@@ -1483,6 +1502,8 @@ int main(int argc, char *argv[])
     report_fd = open("/tmp/usb-report.txt",
                      O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 
+    /* The kernel has already probed EHCI/OHCI before /init starts. */
+    report_qy8_usb_phy_blocks("earliest");
     report_qy8_registers("before-phy");
     report_qy8_usb_phy_blocks("before-init");
     report_tmu_clock_probe();
