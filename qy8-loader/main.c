@@ -60,31 +60,37 @@
 #define SD_BUF0      (*(volatile uint16_t *)(SDHI0_BASE + 0x30))
 
 /* Physical addresses in eboot RAM for SD card info (VA 0x97CFC0E0 -> PA 0x17CFC0E0) */
-#define EBOOT_SD_IS_SDHC (*(volatile uint8_t  *)0x17CFC0E0)
-#define EBOOT_SD_RCA     (*(volatile uint16_t *)0x17CFC0E2)
+#define EBOOT_SD_IS_SDHC (*(volatile uint8_t  *)0x17CFC12A)
+#define EBOOT_SD_RCA     (*(volatile uint16_t *)0x17CFC12E)
 
 /* RGB565 colors */
-#define COLOR_WHITE     0xFFFF
-#define COLOR_DARK_BG   0x0841  /* Dark grey-blue */
-#define COLOR_CYAN      0x07FF
 #define COLOR_BLACK     0x0000
+#define COLOR_DARK_BG   0x0841  /* Very dark grey-blue */
+#define COLOR_WHITE     0xFFFF
+#define COLOR_CYAN      0x07FF
 
 /* Linux kernel entry address */
 #define KERNEL_ENTRY_ADDR 0x08100000
 
 /* Prototypes */
+static void uart_putc(char c);
 static void uart_puts(const char *s);
 static void uart_puthex(uint32_t val);
+static void delay_cycles(volatile uint32_t count);
+static int sdhi_wait_cmd13(uint16_t rca, uint32_t *out_card_status);
+static int sdhi_write_sector(uint32_t lba, const void *buf, uint32_t *out_card_status);
+static void update_stage(uint32_t stage, uint8_t *buf, uint32_t cpsr, uint32_t sctlr,
+                         uint32_t wtcsr, uint32_t wtcnt, uint8_t is_sdhc);
+static void cpg_video_init(void);
+static void video_init(void);
+static void scif1_init(void);
+static int panel_send_frame(const uint8_t *data, uint32_t len);
+static int panel_poll_event(uint32_t max_loops);
+static void draw_boot_screen(void);
+static void write_marker_0x804(uint8_t *buf, uint32_t *out_card_status, const int8_t *panel, int panel_n);
+static void __attribute__((naked, noreturn)) jump_to_kernel(uint32_t entry_addr);
 
-/* ---------------- Microsecond delay ---------------- */
-static void delay_cycles(volatile uint32_t n)
-{
-    while (n--) {
-        __asm__ volatile ("nop");
-    }
-}
-
-/* ---------------- Console UART (SCIF3) ---------------- */
+/* ---------------- UART SCIF3 Helpers ---------------- */
 static void uart_putc(char c)
 {
     while (!(SCIF3_FSR & (1 << 5)));
@@ -109,13 +115,20 @@ static void uart_puthex(uint32_t val)
     }
 }
 
-/* ---------------- SDHI0 Write ---------------- */
+static void delay_cycles(volatile uint32_t count)
+{
+    while (count--) {
+        __asm__ volatile ("nop");
+    }
+}
+
+/* ---------------- SDHI / Marker Helpers (Exact hu-hello v6 implementation) ---------------- */
 static void sdhi_clock_enable(void)
 {
     uint16_t clk = SD_CLK_CTRL;
     if (!(clk & 0x0100)) {
         SD_CLK_CTRL = (clk | 0x0100);
-        delay_cycles(1000);
+        for (volatile int i = 0; i < 1000; i++);
     }
 }
 
@@ -124,20 +137,23 @@ static void sdhi_clock_disable(void)
     uint16_t clk = SD_CLK_CTRL;
     if (clk & 0x0100) {
         SD_CLK_CTRL = (clk & ~0x0100);
-        delay_cycles(1000);
+        for (volatile int i = 0; i < 1000; i++);
     }
 }
 
-static int sdhi_write_sector(uint32_t lba, const void *buf, uint32_t *out_status)
+static int sdhi_write_sector(uint32_t lba, const void *buf, uint32_t *out_card_status)
 {
     const uint16_t *src16 = (const uint16_t *)buf;
     uint32_t arg;
     uint32_t timeout;
-    uint8_t is_sdhc = EBOOT_SD_IS_SDHC;
 
     sdhi_clock_enable();
 
-    arg = is_sdhc ? lba : (lba << 9);
+    if (EBOOT_SD_IS_SDHC) {
+        arg = lba;
+    } else {
+        arg = lba << 9;
+    }
 
     SD_SIZE   = 512;
     SD_SECCNT = 1;
@@ -146,17 +162,16 @@ static int sdhi_write_sector(uint32_t lba, const void *buf, uint32_t *out_status
     SD_ARG1   = (uint16_t)((arg >> 16) & 0xFFFF);
     SD_INFO1  = 0x0000;
     SD_INFO2  = 0x0800;
-    SD_CMD    = 0x0818;
+    SD_CMD    = 0x0818; /* CMD24 */
 
-    timeout = 1000000;
+    timeout = 500000;
     while (!(SD_INFO2 & 0x0200)) {
+        WTCNT = 0x5A0000C0;
         if (SD_INFO2 & 0x007F) {
-            if (out_status) *out_status = ((uint32_t)SD_INFO2 << 16) | SD_INFO1;
             sdhi_clock_disable();
             return -1;
         }
         if (!--timeout) {
-            if (out_status) *out_status = 0xEEEE0001;
             sdhi_clock_disable();
             return -2;
         }
@@ -166,15 +181,14 @@ static int sdhi_write_sector(uint32_t lba, const void *buf, uint32_t *out_status
         SD_BUF0 = src16[i];
     }
 
-    timeout = 1000000;
+    timeout = 500000;
     while (!(SD_INFO1 & 0x0004)) {
+        WTCNT = 0x5A0000C0;
         if (SD_INFO2 & 0x007F) {
-            if (out_status) *out_status = ((uint32_t)SD_INFO2 << 16) | SD_INFO1;
             sdhi_clock_disable();
             return -3;
         }
         if (!--timeout) {
-            if (out_status) *out_status = 0xEEEE0002;
             sdhi_clock_disable();
             return -4;
         }
@@ -185,181 +199,213 @@ static int sdhi_write_sector(uint32_t lba, const void *buf, uint32_t *out_status
     return 0;
 }
 
-/* ---------------- Diagnostic Markers ---------------- */
-static void update_stage(uint32_t stage, uint8_t *buf,
-                         uint32_t in_cpsr, uint32_t in_sctlr,
-                         uint32_t in_wtcsr, uint32_t in_wtcnt,
-                         uint8_t is_sdhc)
+static void update_stage(uint32_t stage, uint8_t *sector_buf, uint32_t in_cpsr, uint32_t in_sctlr,
+                         uint32_t in_wtcsr, uint32_t in_wtcnt, uint8_t is_sdhc)
 {
     uint32_t card_status = 0;
-    for (int i = 0; i < 512; i++) buf[i] = 0;
+    for (int i = 0; i < 512; i++) sector_buf[i] = 0;
 
-    buf[0] = 'H'; buf[1] = 'U'; buf[2] = 'B'; buf[3] = 'O';
-    buf[4] = 'O'; buf[5] = 'T'; buf[6] = '0'; buf[7] = '1';
+    sector_buf[0] = 'H'; sector_buf[1] = 'U';
+    sector_buf[2] = 'B'; sector_buf[3] = 'O';
+    sector_buf[4] = 'O'; sector_buf[5] = 'T';
+    sector_buf[6] = '0'; sector_buf[7] = '1';
 
-    *(uint32_t *)&buf[0x08] = stage;
-    *(uint32_t *)&buf[0x0C] = WTCNT;
-    *(uint32_t *)&buf[0x10] = in_cpsr;
-    *(uint32_t *)&buf[0x14] = in_sctlr;
-    *(uint32_t *)&buf[0x18] = in_wtcsr;
-    *(uint32_t *)&buf[0x1C] = in_wtcnt;
-    buf[0x20] = is_sdhc;
-    *(uint16_t *)&buf[0x22] = EBOOT_SD_RCA;
+    *(uint32_t *)&sector_buf[0x08] = 1;
+    *(uint32_t *)&sector_buf[0x0C] = in_cpsr;
+    *(uint32_t *)&sector_buf[0x10] = in_sctlr;
+    *(uint32_t *)&sector_buf[0x14] = in_wtcsr;
+    *(uint32_t *)&sector_buf[0x18] = in_wtcnt;
+    *(uint32_t *)&sector_buf[0x1C] = (uint32_t)is_sdhc;
 
-    sdhi_write_sector(0x800, buf, &card_status);
+    const uint8_t *ram_eboot = (const uint8_t *)0x08000000;
+    for (int i = 0; i < 16; i++) {
+        sector_buf[0x20 + i] = ram_eboot[i];
+    }
+
+    *(uint32_t *)&sector_buf[0x30] = stage;
+    sdhi_write_sector(0x800, sector_buf, &card_status);
 }
 
-/* ---------------- CPG and Display (DU + TCON) ---------------- */
+/* ---------------- CPG / Video / DU ---------------- */
 static void cpg_video_init(void)
 {
-    /* MSTPCR3: enable DU and peripheral clocks (RMW &=) */
-    CPG_MSTPCR3 &= ~((1u << 29) | (1u << 28) | (1u << 23) | (1u << 15));
+    /* MSTPCR3: clear DU and peripheral clock-gating bits (RMW &= only) */
+    CPG_MSTPCR3 &= 0x8021523D;
 
-    /* MSTPCR5: enable peripheral clock gates */
-    CPG_MSTPCR5 &= ~(1u << 22);
-    CPG_MSTPCR5 &= ~(1u << 21);
-    CPG_MSTPCR5 &= ~(1u << 20);
-    CPG_MSTPCR5 &= ~(1u << 19);
-    CPG_MSTPCR5 &= ~(1u << 18);
+    /* MSTPCR5: clear peripheral clock-gating bits in sequence */
+    CPG_MSTPCR5 &= ~(1u << 29);
     CPG_MSTPCR5 &= ~(1u << 17);
-    CPG_MSTPCR5 &= ~(1u << 16);
-    CPG_MSTPCR5 &= ~(1u << 26);
+    CPG_MSTPCR5 &= ~(1u << 15);
+    CPG_MSTPCR5 &= ~(1u << 13);
+    CPG_MSTPCR5 &= ~(1u << 1);
 }
 
 static void video_init(void)
 {
-    uint32_t n = sizeof(video_init_seq) / sizeof(video_init_seq[0]);
-    for (uint32_t i = 0; i < n; i++) {
-        *(volatile uint32_t *)video_init_seq[i].addr = video_init_seq[i].val;
+    int count = sizeof(video_init_seq) / sizeof(video_init_seq[0]);
+    for (int i = 0; i < count; i++) {
+        volatile uint32_t *reg = (volatile uint32_t *)video_init_seq[i].addr;
+        *reg = video_init_seq[i].val;
     }
 }
 
 /* ---------------- SCIF1 Display Panel ---------------- */
-#define MAX_RAW_RX 512
-static uint8_t panel_rx_raw[MAX_RAW_RX];
-static uint32_t panel_rx_count = 0;
+static uint32_t scif1_tx_timeouts = 0;
 
 static void scif1_init(void)
 {
-    CPG_MSTPCR3 &= ~(1u << 21);
-    delay_cycles(1000);
-
     SCIF1_SCSCR  = 0x0000;
-    SCIF1_SCFCR  = 0x0006;
     SCIF1_SCFSR  = 0x0000;
-
+    SCIF1_SCBRR  = 0x00;
+    SCIF1_SCSPTR = 0x0080;
+    SCIF1_SCFCR  = 0x0006;
     SCIF1_SCSMR  = 0x0000;
-    SCIF1_SCBRR  = 0x13;
+
     SCIF1_CKS    = 0x0000;
+    SCIF1_SCSCR  = 0x0002;
+    SCIF1_DL     = 0x0030;
+    SCIF1_SCSMR  = 0x0000;
+    SCIF1_SCSMR  = 0x0000;
+    SCIF1_SCSMR  = 0x0000;
+    SCIF1_SCFCR  = 0x00F0;
+    SCIF1_SCSCR  = 0x002E;
+
+    SCIF1_SCFCR  = 0x00F2;
+    SCIF1_SCFCR  = 0x00F0;
+    SCIF1_CKS    = 0x0000;
+    SCIF1_SCSCR  = 0x002E;
     SCIF1_DL     = 0x000C; /* 38400 baud */
-
-    SCIF1_SCFCR  = 0x0030;
-    SCIF1_SCSPTR = 0x0003;
-    SCIF1_SCSCR  = 0x0030;
-    delay_cycles(5000);
+    SCIF1_SCSMR  = 0x0030; /* 8E1 ODD Parity */
+    SCIF1_SCSPTR = 0x0000;
+    SCIF1_SCSCR  = 0x003E;
+    SCIF1_SCFCR  = 0x00F4;
+    SCIF1_SCFCR  = 0x00F0;
 }
 
-static void scif1_putc(uint8_t c)
+static int scif1_putc(uint8_t c)
 {
-    while (!(SCIF1_SCFSR & (1 << 5)));
+    uint32_t lim = 50000;
+    while (!(SCIF1_SCFSR & 0x0020)) {
+        if (!--lim) {
+            scif1_tx_timeouts++;
+            return -1;
+        }
+    }
     SCIF1_SCFTDR = c;
-    SCIF1_SCFSR &= ~(1 << 5);
-}
-
-static int scif1_getc_timeout(uint32_t timeout_cycles)
-{
-    while (timeout_cycles--) {
-        if (SCIF1_SCFDR & 0x001F) {
-            uint8_t c = SCIF1_SCFRDR;
-            SCIF1_SCFSR &= ~((1 << 1) | (1 << 0));
-            return (int)c;
-        }
-    }
-    return -1;
-}
-
-/*
- * Polling function with timeout:
- * Lower 5 bits of SCFDR (0x001F) is RX FIFO count.
- * Upper byte is TX FIFO count, so compare (SCFDR & 0x001F).
- */
-static int panel_poll_event(uint32_t max_cycles)
-{
-    int saw_24 = 0;
-    int saw_40 = 0;
-
-    while (max_cycles > 0) {
-        if (SCIF1_SCFDR & 0x001F) {
-            uint8_t c = SCIF1_SCFRDR;
-            SCIF1_SCFSR &= ~((1 << 1) | (1 << 0));
-
-            if (panel_rx_count < MAX_RAW_RX) {
-                panel_rx_raw[panel_rx_count++] = c;
-            }
-
-            if (c == 0x24) saw_24 = 1;
-            if (c == 0x40) saw_40 = 1;
-        }
-        max_cycles--;
-    }
-
-    if (saw_40) return 2;
-    if (saw_24) return 1;
+    SCIF1_SCFSR &= ~0x0060;
     return 0;
 }
 
-static int panel_send_frame(const uint8_t *payload, uint32_t len)
+/*
+ * Receive polling with a timeout:
+ * The lower 5 bits of SCFDR (0x001F) contain the RX FIFO count.
+ * The upper byte contains the TX FIFO count, so compare (SCFDR & 0x001F).
+ */
+static int scif1_getc_timeout(uint8_t *out, uint32_t loops)
+{
+    while (loops--) {
+        if ((SCIF1_SCFSR & 0x0002) || (SCIF1_SCFDR & 0x001F) > 0) {
+            *out = SCIF1_SCFRDR;
+            SCIF1_SCFSR &= ~0x0002;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int panel_send_frame(const uint8_t *data, uint32_t len)
 {
     uint8_t bcc = 0;
-    scif1_putc(0x10);
-    scif1_putc(0x02);
+    if (scif1_putc(0x10) < 0) return -1;
+    if (scif1_putc(0x02) < 0) return -1;
     for (uint32_t i = 0; i < len; i++) {
-        uint8_t b = payload[i];
-        scif1_putc(b);
+        uint8_t b = data[i];
+        if (scif1_putc(b) < 0) return -1;
         bcc ^= b;
         if (b == 0x10) {
-            scif1_putc(0x10);
+            if (scif1_putc(0x10) < 0) return -1;
             bcc ^= 0x10;
         }
     }
-    scif1_putc(0x10);
+    if (scif1_putc(0x10) < 0) return -1;
     bcc ^= 0x10;
-    scif1_putc(0x03);
+    if (scif1_putc(0x03) < 0) return -1;
     bcc ^= 0x03;
-    scif1_putc(bcc);
-
-    int r1 = scif1_getc_timeout(2000000);
-    if (r1 < 0) return -1;
-    int r2 = scif1_getc_timeout(500000);
-    if (r2 < 0) return -2;
-
-    if (panel_rx_count + 2 <= MAX_RAW_RX) {
-        panel_rx_raw[panel_rx_count++] = (uint8_t)r1;
-        panel_rx_raw[panel_rx_count++] = (uint8_t)r2;
-    }
-
-    if (r1 == 0x10 && r2 == 0x06) return 0;
-    return -3;
+    if (scif1_putc(bcc) < 0) return -1;
+    return 0;
 }
 
-/* ---------------- 8x8 font and screen rendering ---------------- */
-static const uint8_t font_h[8] = { 0x42, 0x42, 0x42, 0x7E, 0x42, 0x42, 0x42, 0x00 };
-static const uint8_t font_u[8] = { 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x3C, 0x00 };
-static const uint8_t font_dash[8] = { 0x00, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00 };
-static const uint8_t font_b[8] = { 0x7C, 0x42, 0x42, 0x7C, 0x42, 0x42, 0x7C, 0x00 };
-static const uint8_t font_o[8] = { 0x3C, 0x42, 0x42, 0x42, 0x42, 0x42, 0x3C, 0x00 };
-static const uint8_t font_t[8] = { 0x7E, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00 };
+static uint8_t panel_rx_raw[256];
+static uint32_t panel_rx_count = 0;
 
-static void draw_glyph(uint16_t *fb, int x0, int y0, const uint8_t *glyph, int scale, uint16_t color)
+static int panel_poll_event(uint32_t max_loops)
 {
-    for (int r = 0; r < 8; r++) {
-        uint8_t row = glyph[r];
-        for (int c = 0; c < 8; c++) {
-            if (row & (0x80 >> c)) {
+    uint8_t b;
+    int state = 0;
+    uint8_t frame_cmd = 0;
+
+    while (max_loops--) {
+        if (!scif1_getc_timeout(&b, 100)) {
+            continue;
+        }
+        if (panel_rx_count < sizeof(panel_rx_raw)) {
+            panel_rx_raw[panel_rx_count++] = b;
+        }
+
+        switch (state) {
+        case 0:
+            if (b == 0x10) state = 1;
+            break;
+        case 1:
+            if (b == 0x02) {
+                state = 2;
+            } else if (b == 0x06) {
+                state = 0;
+            } else {
+                state = 0;
+            }
+            break;
+        case 2:
+            frame_cmd = b;
+            state = 3;
+            break;
+        case 3:
+            if (b == 0x10) state = 4;
+            break;
+        case 4:
+            if (b == 0x03) {
+                state = 5;
+            } else {
+                state = 3;
+            }
+            break;
+        case 5:
+            if (frame_cmd == 0x24) return 1;
+            if (frame_cmd == 0x40) return 2;
+            state = 0;
+            break;
+        }
+    }
+    return 0;
+}
+
+static const uint8_t font_h[8] = { 0x40, 0x40, 0x58, 0x64, 0x44, 0x44, 0x44, 0x00 };
+static const uint8_t font_u[8] = { 0x00, 0x00, 0x44, 0x44, 0x44, 0x44, 0x3C, 0x00 };
+static const uint8_t font_dash[8] = { 0x00, 0x00, 0x00, 0x7E, 0x7E, 0x00, 0x00, 0x00 };
+static const uint8_t font_b[8] = { 0x40, 0x40, 0x5C, 0x62, 0x42, 0x62, 0x5C, 0x00 };
+static const uint8_t font_o[8] = { 0x00, 0x00, 0x3C, 0x42, 0x42, 0x42, 0x3C, 0x00 };
+static const uint8_t font_t[8] = { 0x10, 0x10, 0x7C, 0x10, 0x10, 0x10, 0x0E, 0x00 };
+
+static void draw_glyph(volatile uint16_t *fb, int x0, int y0, const uint8_t *glyph, int scale, uint16_t color)
+{
+    for (int row = 0; row < 8; row++) {
+        uint8_t b = glyph[row];
+        for (int col = 0; col < 8; col++) {
+            if (b & (0x80 >> col)) {
                 for (int dy = 0; dy < scale; dy++) {
                     for (int dx = 0; dx < scale; dx++) {
-                        int x = x0 + c * scale + dx;
-                        int y = y0 + r * scale + dy;
+                        int x = x0 + col * scale + dx;
+                        int y = y0 + row * scale + dy;
                         if (x >= 0 && x < FB_WIDTH && y >= 0 && y < FB_HEIGHT) {
                             fb[y * FB_WIDTH + x] = color;
                         }
@@ -372,14 +418,14 @@ static void draw_glyph(uint16_t *fb, int x0, int y0, const uint8_t *glyph, int s
 
 static void draw_boot_screen(void)
 {
-    uint16_t *fb = (uint16_t *)FB_ADDR;
+    volatile uint16_t *fb = (volatile uint16_t *)FB_ADDR;
 
-    /* Fill framebuffer with white */
+    /* Fill the buffer with white so the boot screen is easy to distinguish */
     for (int i = 0; i < FB_WIDTH * FB_HEIGHT; i++) {
         fb[i] = COLOR_WHITE;
     }
 
-    /* Border: 4 pixels */
+    /* Four-pixel border */
     for (int x = 0; x < FB_WIDTH; x++) {
         for (int t = 0; t < 4; t++) {
             fb[t * FB_WIDTH + x] = COLOR_CYAN;
@@ -393,7 +439,8 @@ static void draw_boot_screen(void)
         }
     }
 
-    /* Text "hu-boot": 7 characters, scale 6x6 -> 48x48 pixels per glyph */
+    /* Text "hu-boot": 7 characters, scale 6 -> 48x48 pixels per glyph */
+    /* Text width: 7 * (48 + 8) = 384 pixels; centered at x=208, y=216 */
     int scale = 6;
     int step = 8 * scale + 8;
     int x = (FB_WIDTH - (7 * step - 8)) / 2;
@@ -433,7 +480,7 @@ static void write_marker_0x804(uint8_t *buf, uint32_t *out_card_status, const in
         buf[0x44 + i] = (uint8_t)panel[i];
     }
 
-    /* +0x5C: bytes received from panel; +0x60..: raw log (up to 416 B) */
+    /* +0x5C: received byte count; +0x60..: raw log (up to 416 bytes) */
     *(uint32_t *)&buf[0x5C] = panel_rx_count;
     for (uint32_t i = 0; i < panel_rx_count && i < 416; i++) {
         buf[0x60 + i] = panel_rx_raw[i];
@@ -451,7 +498,10 @@ static void write_marker_0x804(uint8_t *buf, uint32_t *out_card_status, const in
 #define L2C_INV_WAY     0x77C
 
 /*
- * Disable and invalidate L2 without writeback before jumping to kernel.
+ * The kernel decompressor enables caches. If eboot left L2 enabled, the
+ * decompressed kernel may remain in L2 after only L1 is cleared. Disable and
+ * invalidate L2 without writeback: the bootloader and kernel are already
+ * correct in RAM, while dirty L2 lines contain stale eboot data.
  */
 static void l2_disable_and_mark(uint8_t *buf, uint32_t *out_card_status)
 {
@@ -491,16 +541,16 @@ static void l2_disable_and_mark(uint8_t *buf, uint32_t *out_card_status)
 static void __attribute__((naked, noreturn)) jump_to_kernel(uint32_t entry_addr)
 {
     /*
-     * AAPCS: entry_addr passed in r0.
-     * Linux ARM boot protocol:
+     * AAPCS: entry_addr is passed in r0.
+     * ARM Linux boot protocol:
      * - r0 = 0
      * - r1 = 0xFFFFFFFF (~0UL)
-     * - r2 = 0 (for appended DTB / CONFIG_ARM_APPENDED_DTB)
-     * - MMU/caches disabled, IRQ/FIQ masked.
+     * - r2 = 0 (for an appended DTB / CONFIG_ARM_APPENDED_DTB)
+     * - MMU and caches disabled, IRQ/FIQ masked.
      */
     __asm__ volatile (
         "mov r3, r0\n\t"       /* preserve entry_addr in r3 */
-        "cpsid if\n\t"         /* disable IRQ and FIQ */
+        "cpsid if\n\t"         /* mask IRQ and FIQ */
         "mov r0, #0\n\t"       /* r0 = 0 */
         "mvn r1, #0\n\t"       /* r1 = ~0 = 0xFFFFFFFF */
         "mov r2, #0\n\t"       /* r2 = 0 */
@@ -532,12 +582,12 @@ int main(uint32_t in_cpsr, uint32_t in_sctlr, uint32_t in_wtcsr, uint32_t in_wtc
     uart_puts("[BOOT] 1. Writing marker 0x800 stage 1...\r\n");
     update_stage(1, sector_buf, in_cpsr, in_sctlr, in_wtcsr, in_wtcnt, is_sdhc);
 
-    /* 3. Initialize display (CPG, DU+TCON, SCIF1 panel, draw screen) */
+    /* 3. Initialize display (CPG, DU+TCON, SCIF1 panel, draw boot screen) */
     uart_puts("[BOOT] 2. Initializing Display (CPG, DU, TCON)...\r\n");
     cpg_video_init();
     video_init();
 
-    uart_puts("[BOOT] 3. Rendering boot screen...\r\n");
+    uart_puts("[BOOT] 3. Rendering 'hu-boot' screen...\r\n");
     draw_boot_screen();
 
     uart_puts("[BOOT] 4. Panel SCIF1 exchange...\r\n");
@@ -557,7 +607,7 @@ int main(uint32_t in_cpsr, uint32_t in_sctlr, uint32_t in_wtcsr, uint32_t in_wtc
     panel[pn++] = panel_send_frame((const uint8_t[]){ 0x40, 0x31, 0x31, 0x10 }, 4);
     panel[pn++] = panel_poll_event(10000);
 
-    /* 4. Write marker 0x804 (MODEMR and MSTPCR) */
+    /* 4. Write marker 0x804 (MODEMR and MSTPCR0..6) */
     uart_puts("[BOOT] 5. Writing hardware status to marker 0x804 (MODEMR, MSTPCR)...\r\n");
     write_marker_0x804(sector_buf, &card_status, panel, pn);
 
@@ -569,12 +619,12 @@ int main(uint32_t in_cpsr, uint32_t in_sctlr, uint32_t in_wtcsr, uint32_t in_wtc
     uart_puts("[BOOT] 6. Writing marker 0x800 stage 2 (ready to jump)...\r\n");
     update_stage(2, sector_buf, in_cpsr, in_sctlr, in_wtcsr, in_wtcnt, is_sdhc);
 
-    /* 6. SCTLR check and jump preparation */
+    /* 6. Check SCTLR and prepare to jump */
     uint32_t sctlr;
     __asm__ volatile ("mrc p15, 0, %0, c1, c0, 0" : "=r" (sctlr));
     uart_puts("[BOOT] Current SCTLR="); uart_puthex(sctlr); uart_puts("\r\n");
 
-    /* Ensure MMU (bit 0), D-cache (bit 2), I-cache (bit 12) are disabled */
+    /* Ensure MMU (bit 0), D-cache (bit 2), and I-cache (bit 12) are disabled */
     sctlr &= ~((1 << 0) | (1 << 2) | (1 << 12));
     __asm__ volatile ("mcr p15, 0, %0, c1, c0, 0" : : "r" (sctlr));
 
