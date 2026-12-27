@@ -438,6 +438,7 @@ static void init_signal_handler(int signo)
 #define QY8_USBST       0x08u
 #define QY8_USBEH0      0x0Cu
 #define QY8_USBOH0      0x1Cu
+#define QY8_USBCTL0     0x58u
 #define QY8_HSQCTL1     0x24u
 #define QY8_HSQCTL2     0x28u
 #define QY8_PHY_ENB     (1u << 0)
@@ -457,6 +458,22 @@ static volatile uint32_t *map_mmio_page(uint32_t base, int *fd_out)
         return NULL;
     uint32_t page = base & ~0xfffu;
     void *map = mmap(NULL, 0x1000, PROT_READ, MAP_SHARED, fd, (off_t)page);
+    if (map == MAP_FAILED) {
+        close(fd);
+        return NULL;
+    }
+    *fd_out = fd;
+    return (volatile uint32_t *)((uint8_t *)map + (base & 0xfffu));
+}
+
+static volatile uint32_t *map_mmio_page_rw(uint32_t base, int *fd_out)
+{
+    int fd = open("/dev/mem", O_RDWR | O_SYNC);
+    if (fd < 0)
+        return NULL;
+    uint32_t page = base & ~0xfffu;
+    void *map = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE,
+                     MAP_SHARED, fd, (off_t)page);
     if (map == MAP_FAILED) {
         close(fd);
         return NULL;
@@ -545,6 +562,17 @@ static void report_qy8_registers(const char *when)
         unmap_mmio_page(phy, QY8_USBPHY_BASE, fd);
     }
 
+    fd = -1;
+    volatile uint32_t *mode_reg = map_mmio_page(0xffe71800u, &fd);
+    if (!mode_reg) {
+        dual_printf("[REG] %s USB mode candidate 0xffe71800 read failed: %d\n",
+                    when, errno);
+    } else {
+        dual_printf("[REG] %s USB mode candidate 0xffe71800=%08x\n",
+                    when, mode_reg[0]);
+        unmap_mmio_page(mode_reg, 0xffe71800u, fd);
+    }
+
     const uint32_t host_base[] = { 0xffe70000u, 0xffe70400u };
     const char *host_name[] = { "EHCI", "OHCI" };
     for (unsigned int host = 0; host < 2; host++) {
@@ -557,9 +585,34 @@ static void report_qy8_registers(const char *when)
         dual_printf("[REG] %s %s", when, host_name[host]);
         for (unsigned int i = 0; i < 16; i++)
             dual_printf(" +%02x=%08x", i * 4, regs[i]);
+        if (host == 0)
+            dual_printf(" IPBUF(+94)=%08x IPBUF_EN(+9c)=%08x",
+                        regs[0x94 / 4], regs[0x9c / 4]);
         dual_printf("\n");
         unmap_mmio_page(regs, host_base[host], fd);
     }
+}
+
+static void report_qy8_usb_phy_block(const char *when, uint32_t base,
+                                     const char *name)
+{
+    int fd = -1;
+    volatile uint32_t *regs = map_mmio_page(base, &fd);
+    if (!regs) {
+        dual_printf("[PHY-DUMP] %s %s map failed errno=%d\n", when, name, errno);
+        return;
+    }
+    dual_printf("[PHY-DUMP] %s %s base=%08x", when, name, base);
+    for (unsigned int offset = 0; offset < 0x100; offset += 4)
+        dual_printf(" %02x=%08x", offset, regs[offset / 4]);
+    dual_printf("\n");
+    unmap_mmio_page(regs, base, fd);
+}
+
+static void report_qy8_usb_phy_blocks(const char *when)
+{
+    report_qy8_usb_phy_block(when, QY8_USBPHY_BASE, "PHY");
+    report_qy8_usb_phy_block(when, 0xffe76000u, "HSQ");
 }
 
 static uint64_t timespec_ns(const struct timespec *ts)
@@ -724,53 +777,86 @@ static int init_qy8_usb_phy(void)
     volatile uint32_t *regs = (volatile uint32_t *)(map +
                                             (QY8_USBPHY_BASE - QY8_USBPHY_MAP_BASE));
 
-    uint32_t pctrl0 = regs[QY8_USBPCTRL0 / 4];
-    uint32_t pctrl1 = regs[QY8_USBPCTRL1 / 4];
     uint32_t status = regs[QY8_USBST / 4];
-    dual_printf("[PHY] PCTRL0=%08x PCTRL1=%08x USBST=%08x\n",
-                pctrl0, pctrl1, status);
-    if (status == (QY8_ST_ACT | QY8_ST_PLL)) {
-        dual_printf("[PHY] already ready; no writes (OK)\n");
+    uint32_t ctl0_before = regs[QY8_USBCTL0 / 4];
+    dual_printf("[PHY] WinCE-sequence start PCTRL0=%08x PCTRL1=%08x USBST=%08x USBCTL0=%08x\n",
+                regs[QY8_USBPCTRL0 / 4], regs[QY8_USBPCTRL1 / 4],
+                status, ctl0_before);
+
+    /* WinCE NK QY8652NB: USBCTL0 |= 0x80 precedes the PHY sequence. */
+    regs[QY8_USBCTL0 / 4] = ctl0_before | 0x80u;
+    dual_printf("[PHY] USBCTL0 RMW before=%08x after=%08x\n",
+                ctl0_before, regs[QY8_USBCTL0 / 4]);
+
+    int mode_fd = -1;
+    volatile uint32_t *mode_reg = map_mmio_page_rw(0xffe71800u, &mode_fd);
+    if (!mode_reg) {
+        dual_printf("[PHY] 0xffe71800 map failed errno=%d\n", errno);
         munmap(map, 0x1000);
-        return 0;
+        return -1;
     }
+    uint32_t mode_before = mode_reg[0];
+    mode_reg[0] = 0;
+    dual_printf("[PHY] 0xffe71800 WinCE mode=4 write=00000000 before=%08x after=%08x\n",
+                mode_before, mode_reg[0]);
+    unmap_mmio_page(mode_reg, 0xffe71800u, mode_fd);
+
+    int gpio_fd = -1;
+    volatile uint32_t *gpio4 = map_mmio_page(0xffc44000u, &gpio_fd);
+    uint32_t gpio4_indt = gpio4 ? gpio4[0x0c / 4] : 0;
+    if (!gpio4)
+        dual_printf("[PHY] GPIO4 INDT read failed errno=%d; using zero straps\n", errno);
+    uint32_t hsqctl1_value = (gpio4_indt & 0x00000200u) ? 0x41u : 0;
+    uint32_t hsqctl2_value = (gpio4_indt & 0x04000000u) ? 0x0fu : 0x0du;
+    dual_printf("[PHY] GPIO4 INDT=%08x HSQ write values=%08x/%08x\n",
+                gpio4_indt, hsqctl1_value, hsqctl2_value);
+    if (gpio4)
+        unmap_mmio_page(gpio4, 0xffc44000u, gpio_fd);
 
     regs[QY8_USBPCTRL1 / 4] = QY8_PHY_ENB;
-    pctrl1 = regs[QY8_USBPCTRL1 / 4];
-    uint32_t pctrl1_step1 = pctrl1;
+    dual_printf("[PHY] PCTRL1 step1=%08x\n", regs[QY8_USBPCTRL1 / 4]);
     regs[QY8_USBPCTRL1 / 4] = QY8_PHY_ENB | QY8_PLL_ENB;
-    pctrl1 = regs[QY8_USBPCTRL1 / 4];
-    dual_printf("[PHY] PCTRL1 step1=%08x step2=%08x\n", pctrl1_step1, pctrl1);
-    /* rcar_phy_platform_data.ferrite_bead defaults false: HSQCTL1=0, HSQCTL2=7. */
-    regs[QY8_HSQCTL1 / 4] = 0;
-    uint32_t hsqctl1 = regs[QY8_HSQCTL1 / 4];
-    regs[QY8_HSQCTL2 / 4] = 7;
-    dual_printf("[PHY] HSQCTL1=%08x HSQCTL2=%08x ferrite=0\n",
-                hsqctl1, regs[QY8_HSQCTL2 / 4]);
+    dual_printf("[PHY] PCTRL1 step2=%08x\n", regs[QY8_USBPCTRL1 / 4]);
+    int hsq_fd = -1;
+    volatile uint32_t *hsq_map = map_mmio_page_rw(0xffe76000u, &hsq_fd);
+    if (!hsq_map) {
+        dual_printf("[PHY] HSQ block map failed errno=%d\n", errno);
+        munmap(map, 0x1000);
+        return -1;
+    }
+    volatile uint32_t *hsq = hsq_map;
+    hsq[QY8_HSQCTL1 / 4] = hsqctl1_value;
+    hsq[QY8_HSQCTL2 / 4] = hsqctl2_value;
+    dual_printf("[PHY] HSQCTL1 write=%08x readback=%08x HSQCTL2 write=%08x readback=%08x\n",
+                hsqctl1_value, hsq[QY8_HSQCTL1 / 4], hsqctl2_value,
+                hsq[QY8_HSQCTL2 / 4]);
 
-    int attempt;
-    for (attempt = 0; attempt < 1024; attempt++) {
-        usleep(10);
+    unsigned int attempt;
+    for (attempt = 0; attempt < 0x7a1200u; attempt++) {
         status = regs[QY8_USBST / 4];
-        if (status == (QY8_ST_ACT | QY8_ST_PLL))
+        if ((status & (QY8_ST_ACT | QY8_ST_PLL)) == (QY8_ST_ACT | QY8_ST_PLL))
             break;
     }
-    dual_printf("[PHY] USBST poll=%d value=%08x (%s)\n",
-                attempt < 1024 ? attempt + 1 : 1024, status,
-                status == (QY8_ST_ACT | QY8_ST_PLL) ? "ready" : "TIMEOUT");
-    if (status != (QY8_ST_ACT | QY8_ST_PLL)) {
+    unsigned int poll_count = attempt < 0x7a1200u ? attempt + 1 : attempt;
+    dual_printf("[PHY] USBST poll=%u value=%08x (%s)\n", poll_count, status,
+                (status & (QY8_ST_ACT | QY8_ST_PLL)) == (QY8_ST_ACT | QY8_ST_PLL)
+                    ? "ready" : "TIMEOUT");
+    if ((status & (QY8_ST_ACT | QY8_ST_PLL)) != (QY8_ST_ACT | QY8_ST_PLL)) {
+        unmap_mmio_page(hsq_map, 0xffe76000u, hsq_fd);
         munmap(map, 0x1000);
         return -2;
     }
 
-    regs[QY8_USBPCTRL1 / 4] = QY8_PHY_ENB | QY8_PLL_ENB | QY8_PHY_RST;
-    pctrl1 = regs[QY8_USBPCTRL1 / 4];
-    uint32_t pctrl1_step3 = pctrl1;
-    /* v4.4 driver uses zeroed rcar_phy_platform_data for unspecified board pins. */
-    regs[QY8_USBPCTRL0 / 4] = 0;
-    uint32_t pctrl0_after = regs[QY8_USBPCTRL0 / 4];
-    dual_printf("[PHY] PCTRL1 step3=%08x PCTRL0 pdata-default=%08x\n",
-                pctrl1_step3, pctrl0_after);
+    regs[QY8_USBPCTRL1 / 4] = 7;
+    dual_printf("[PHY] PCTRL1 final=%08x\n", regs[QY8_USBPCTRL1 / 4]);
+    unmap_mmio_page(hsq_map, 0xffe76000u, hsq_fd);
+    volatile uint32_t *ehci = (volatile uint32_t *)map;
+    ehci[0x94 / 4] = 0x00ff0040u;
+    dual_printf("[PHY] EHCI IP internal buffer +0x94 write=00ff0040 readback=%08x\n",
+                ehci[0x94 / 4]);
+    ehci[0x9c / 4] = 1;
+    dual_printf("[PHY] EHCI IP internal buffer enable +0x9c write=00000001 readback=%08x\n",
+                ehci[0x9c / 4]);
     regs[QY8_USBEH0 / 4] = 0;
     uint32_t usbeh0 = regs[QY8_USBEH0 / 4];
     regs[QY8_USBOH0 / 4] = 0;
@@ -778,6 +864,44 @@ static int init_qy8_usb_phy(void)
                 usbeh0, regs[QY8_USBOH0 / 4]);
     munmap(map, 0x1000);
     return 0;
+}
+
+static int write_sysfs_value(const char *path, const char *value)
+{
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        dual_printf("[USB-REBIND] %s=%s open failed errno=%d\n", path, value, errno);
+        return -1;
+    }
+    size_t size = strlen(value);
+    ssize_t written = write(fd, value, size);
+    int saved_errno = errno;
+    close(fd);
+    dual_printf("[USB-REBIND] %s=%s result=%ld errno=%d\n", path, value,
+                (long)written, written == (ssize_t)size ? 0 : saved_errno);
+    return written == (ssize_t)size ? 0 : -1;
+}
+
+static void rebind_qy8_usb_hosts(void)
+{
+    static const struct {
+        const char *driver;
+        const char *device;
+    } hosts[] = {
+        { "ehci-platform", "ffe70000.usb" },
+        { "ohci-platform", "ffe70400.usb" },
+    };
+    for (size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); i++) {
+        char path[160];
+        snprintf(path, sizeof(path), "/sys/bus/platform/drivers/%s/unbind", hosts[i].driver);
+        write_sysfs_value(path, hosts[i].device);
+    }
+    sleep(1);
+    for (size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); i++) {
+        char path[160];
+        snprintf(path, sizeof(path), "/sys/bus/platform/drivers/%s/bind", hosts[i].driver);
+        write_sysfs_value(path, hosts[i].device);
+    }
 }
 
 static int read_sys_attr(const char *path, char *buf, size_t size)
@@ -1360,9 +1484,14 @@ int main(int argc, char *argv[])
                      O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 
     report_qy8_registers("before-phy");
+    report_qy8_usb_phy_blocks("before-init");
     report_tmu_clock_probe();
-    init_qy8_usb_phy();
+    int phy_result = init_qy8_usb_phy();
+    dual_printf("[PHY] init result=%d\n", phy_result);
     report_qy8_registers("after-phy");
+    report_qy8_usb_phy_blocks("after-init");
+    rebind_qy8_usb_hosts();
+    report_qy8_usb_phy_blocks("after-rebind");
     report_qy8_usb();
     report_qy8_sdhi();
     copy_report_to_serial();
