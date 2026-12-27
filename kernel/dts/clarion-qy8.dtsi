@@ -64,7 +64,7 @@
 		#size-cells = <1>;
 		ranges;
 
-		bootargs = "console=ttySC0,115200 console=tty0 fbcon=font:SUN12x22 clk_ignore_unused ignore_loglevel initcall_debug";
+		bootargs = "console=ttySC0,115200 console=tty0 fbcon=font:SUN12x22 clk_ignore_unused ignore_loglevel";
 
 		framebuffer0: framebuffer@10119400 {
 			compatible = "simple-framebuffer";
@@ -146,9 +146,20 @@
 			status = "okay";
 		};
 
+		usb_host_init: usb-host-init@ffe70800 {
+			compatible = "renesas,r8a7778-usb-host-init";
+			reg = <0xffe70800 0x100>,
+			      <0xffe71800 0x100>,
+			      <0xffe76000 0x100>,
+			      <0xffc44000 0x1000>;
+			reg-names = "phy", "mode", "hsq", "gpio4";
+			ehci = <&ehci>;
+		};
+
 		/* QY8 EHCI and OHCI share the demultiplexed GIC SPI 44 line. */
 		ehci: usb@ffe70000 {
-			compatible = "generic-ehci";
+			compatible = "renesas,r8a7778-ehci", "generic-ehci";
+			renesas,usb-host-init = <&usb_host_init>;
 			reg = <0xffe70000 0x400>;
 			interrupt-parent = <&gic>;
 			interrupts = <0 44 4>;
@@ -156,7 +167,8 @@
 		};
 
 		ohci: usb@ffe70400 {
-			compatible = "generic-ohci";
+			compatible = "renesas,r8a7778-ohci", "generic-ohci";
+			renesas,usb-host-init = <&usb_host_init>;
 			reg = <0xffe70400 0x400>;
 			interrupt-parent = <&gic>;
 			interrupts = <0 44 4>;
