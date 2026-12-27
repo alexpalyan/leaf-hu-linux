@@ -59,7 +59,8 @@
 #define SD_ERR_STS2  (*(volatile uint16_t *)(SDHI0_BASE + 0x2E))
 #define SD_BUF0      (*(volatile uint16_t *)(SDHI0_BASE + 0x30))
 
-/* Physical addresses in eboot RAM for SD card info (VA 0x97CFC0E0 -> PA 0x17CFC0E0) */
+/* Eboot SD structure: VA 0x97CFC0E0 / PA 0x17CFC0E0;
+ * is_sdhc at +0x4A and RCA at +0x4E. */
 #define EBOOT_SD_IS_SDHC (*(volatile uint8_t  *)0x17CFC12A)
 #define EBOOT_SD_RCA     (*(volatile uint16_t *)0x17CFC12E)
 
