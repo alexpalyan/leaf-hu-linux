@@ -398,7 +398,8 @@ static void handle_power_action(void)
         return;
     }
 
-    dual_printf("[shutdown] BMF normalized; remove the card now\n");
+    dual_printf("[shutdown] First turn off the vehicle.\n"
+                "[shutdown] Remove the card only after the head unit is off.\n");
     int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
     if (fd < 0) {
         dual_printf("[shutdown] /dev/mem open for WDT failed: %d\n", errno);
@@ -430,33 +431,9 @@ static void init_signal_handler(int signo)
         power_action = signo;
 }
 
-#define QY8_USBPHY_BASE 0xFFE70800u
-#define QY8_USBPHY_MAP_BASE 0xFFE70000u
-#define QY8_USBPCTRL0   0x00u
-#define QY8_USBPCTRL1   0x04u
-#define QY8_USBST       0x08u
-#define QY8_USBEH0      0x0Cu
-#define QY8_USBOH0      0x1Cu
-#define QY8_HSQCTL1     0x24u
-#define QY8_HSQCTL2     0x28u
-#define QY8_PHY_ENB     (1u << 0)
-#define QY8_PLL_ENB     (1u << 1)
-#define QY8_PHY_RST     (1u << 2)
-#define QY8_ST_ACT      (1u << 31)
-#define QY8_ST_PLL      (1u << 30)
-
 static int screen_fd = -1;
 static int serial_fd = -1;
 static int report_fd = -1;
-
-static void report_only_printf(const char *fmt, ...)
-{
-    va_list args;
-    va_start(args, fmt);
-    if (report_fd >= 0)
-        vdprintf(report_fd, fmt, args);
-    va_end(args);
-}
 
 static void dual_printf(const char *fmt, ...)
 {
@@ -479,79 +456,6 @@ static void dual_printf(const char *fmt, ...)
     va_end(args);
 }
 
-static int init_qy8_usb_phy(void)
-{
-    int fd = open("/dev/mem", O_RDWR | O_SYNC);
-    if (fd < 0) {
-        dual_printf("[PHY] /dev/mem open failed: %d\n", errno);
-        return -1;
-    }
-    uint8_t *map = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE,
-                        MAP_SHARED, fd, QY8_USBPHY_MAP_BASE);
-    close(fd);
-    if (map == MAP_FAILED) {
-        dual_printf("[PHY] mmap 0x%08x failed: %d\n", QY8_USBPHY_MAP_BASE, errno);
-        return -1;
-    }
-    volatile uint32_t *regs = (volatile uint32_t *)(map +
-                                            (QY8_USBPHY_BASE - QY8_USBPHY_MAP_BASE));
-
-    uint32_t pctrl0 = regs[QY8_USBPCTRL0 / 4];
-    uint32_t pctrl1 = regs[QY8_USBPCTRL1 / 4];
-    uint32_t status = regs[QY8_USBST / 4];
-    dual_printf("[PHY] PCTRL0=%08x PCTRL1=%08x USBST=%08x\n",
-                pctrl0, pctrl1, status);
-    if (status == (QY8_ST_ACT | QY8_ST_PLL)) {
-        dual_printf("[PHY] already ready; no writes (OK)\n");
-        munmap(map, 0x1000);
-        return 0;
-    }
-
-    regs[QY8_USBPCTRL1 / 4] = QY8_PHY_ENB;
-    pctrl1 = regs[QY8_USBPCTRL1 / 4];
-    uint32_t pctrl1_step1 = pctrl1;
-    regs[QY8_USBPCTRL1 / 4] = QY8_PHY_ENB | QY8_PLL_ENB;
-    pctrl1 = regs[QY8_USBPCTRL1 / 4];
-    dual_printf("[PHY] PCTRL1 step1=%08x step2=%08x\n", pctrl1_step1, pctrl1);
-    /* rcar_phy_platform_data.ferrite_bead defaults false: HSQCTL1=0, HSQCTL2=7. */
-    regs[QY8_HSQCTL1 / 4] = 0;
-    uint32_t hsqctl1 = regs[QY8_HSQCTL1 / 4];
-    regs[QY8_HSQCTL2 / 4] = 7;
-    dual_printf("[PHY] HSQCTL1=%08x HSQCTL2=%08x ferrite=0\n",
-                hsqctl1, regs[QY8_HSQCTL2 / 4]);
-
-    int attempt;
-    for (attempt = 0; attempt < 1024; attempt++) {
-        usleep(10);
-        status = regs[QY8_USBST / 4];
-        if (status == (QY8_ST_ACT | QY8_ST_PLL))
-            break;
-    }
-    dual_printf("[PHY] USBST poll=%d value=%08x (%s)\n",
-                attempt < 1024 ? attempt + 1 : 1024, status,
-                status == (QY8_ST_ACT | QY8_ST_PLL) ? "ready" : "TIMEOUT");
-    if (status != (QY8_ST_ACT | QY8_ST_PLL)) {
-        munmap(map, 0x1000);
-        return -2;
-    }
-
-    regs[QY8_USBPCTRL1 / 4] = QY8_PHY_ENB | QY8_PLL_ENB | QY8_PHY_RST;
-    pctrl1 = regs[QY8_USBPCTRL1 / 4];
-    uint32_t pctrl1_step3 = pctrl1;
-    /* v4.4 driver uses zeroed rcar_phy_platform_data for unspecified board pins. */
-    regs[QY8_USBPCTRL0 / 4] = 0;
-    uint32_t pctrl0_after = regs[QY8_USBPCTRL0 / 4];
-    dual_printf("[PHY] PCTRL1 step3=%08x PCTRL0 pdata-default=%08x\n",
-                pctrl1_step3, pctrl0_after);
-    regs[QY8_USBEH0 / 4] = 0;
-    uint32_t usbeh0 = regs[QY8_USBEH0 / 4];
-    regs[QY8_USBOH0 / 4] = 0;
-    dual_printf("[PHY] USBEH0=%08x USBOH0=%08x init OK\n",
-                usbeh0, regs[QY8_USBOH0 / 4]);
-    munmap(map, 0x1000);
-    return 0;
-}
-
 static int read_sys_attr(const char *path, char *buf, size_t size)
 {
     FILE *f = fopen(path, "r");
@@ -564,6 +468,11 @@ static int read_sys_attr(const char *path, char *buf, size_t size)
     fclose(f);
     buf[strcspn(buf, "\r\n")] = '\0';
     return 0;
+}
+
+static uint64_t timespec_ns(const struct timespec *ts)
+{
+    return (uint64_t)ts->tv_sec * 1000000000ull + (uint64_t)ts->tv_nsec;
 }
 
 static int count_usb_devices(void)
@@ -594,6 +503,15 @@ static int count_usb_devices(void)
     return count;
 }
 
+static int usb_root_hub_present(const char *name)
+{
+    char path[128];
+    struct stat st;
+
+    snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s", name);
+    return stat(path, &st) == 0;
+}
+
 static int wait_usb_devices(unsigned int seconds)
 {
     for (unsigned int elapsed = 0; elapsed <= seconds; elapsed++) {
@@ -607,58 +525,21 @@ static int wait_usb_devices(unsigned int seconds)
     return 0;
 }
 
-static int contains_case(const char *line, const char *needle)
-{
-    size_t n = strlen(needle);
-    for (; *line; line++) {
-        size_t i;
-        for (i = 0; i < n && line[i]; i++) {
-            char a = line[i] >= 'A' && line[i] <= 'Z' ? line[i] + ('a' - 'A') : line[i];
-            char b = needle[i] >= 'A' && needle[i] <= 'Z' ? needle[i] + ('a' - 'A') : needle[i];
-            if (a != b)
-                break;
-        }
-        if (i == n)
-            return 1;
-    }
-    return 0;
-}
-
-static void print_usb_descriptors(const char *device, const char *base)
-{
-    char path[768];
-    snprintf(path, sizeof(path), "%s/descriptors", base);
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        dual_printf("[USB] %s descriptors unavailable\n", device);
-        return;
-    }
-    unsigned char data[4096];
-    size_t n = fread(data, 1, sizeof(data), f);
-    fclose(f);
-    for (size_t off = 0; off < n; off += 16) {
-        dual_printf("[USB] %04zx:", off);
-        size_t end = off + 16 < n ? off + 16 : n;
-        for (size_t i = off; i < end; i++)
-            dual_printf(" %02x", data[i]);
-        dual_printf("\n");
-    }
-}
-
-static void print_usb_inventory(int root_hubs)
+static void print_usb_inventory(void)
 {
     DIR *dir = opendir("/sys/bus/usb/devices");
     if (!dir) {
-        dual_printf("[USB] cannot open /sys/bus/usb/devices\n");
+        dual_printf("[USB] device list unavailable: %d\n", errno);
         return;
     }
+
     struct dirent *entry;
     while ((entry = readdir(dir))) {
         if (strchr(entry->d_name, ':'))
             continue;
-        if ((root_hubs && strchr(entry->d_name, '-')) ||
-            (!root_hubs && !strchr(entry->d_name, '-')))
+        if (strncmp(entry->d_name, "usb", 3) && !strchr(entry->d_name, '-'))
             continue;
+
         char base[512], path[768], vendor[32], product_id[32];
         snprintf(base, sizeof(base), "/sys/bus/usb/devices/%s", entry->d_name);
         snprintf(path, sizeof(path), "%s/idVendor", base);
@@ -667,181 +548,140 @@ static void print_usb_inventory(int root_hubs)
         snprintf(path, sizeof(path), "%s/idProduct", base);
         if (read_sys_attr(path, product_id, sizeof(product_id)) < 0)
             strcpy(product_id, "????");
+
         dual_printf("[USB] %s %s:%s", entry->d_name, vendor, product_id);
-        const char *attrs[] = {"manufacturer", "product", "speed", "bNumConfigurations"};
-        const char *labels[] = {"mfr", "prod", "speed", "configs"};
-        for (size_t a = 0; a < 4; a++) {
+        const char *attrs[] = {"manufacturer", "product", "speed"};
+        const char *labels[] = {"mfr", "prod", "speed"};
+        for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {
             char value[128];
-            snprintf(path, sizeof(path), "%s/%s", base, attrs[a]);
+            snprintf(path, sizeof(path), "%s/%s", base, attrs[i]);
             if (read_sys_attr(path, value, sizeof(value)) == 0)
-                dual_printf(" %s=%s", labels[a], value);
+                dual_printf(" %s=%s", labels[i], value);
         }
         dual_printf("\n");
-
-        char iface_parent[512];
-        if (!strncmp(entry->d_name, "usb", 3) && entry->d_name[3] >= '0' &&
-            entry->d_name[3] <= '9')
-            snprintf(iface_parent, sizeof(iface_parent), "%s-0", entry->d_name + 3);
-        else
-            snprintf(iface_parent, sizeof(iface_parent), "%s", entry->d_name);
-        DIR *sub = opendir("/sys/bus/usb/devices");
-        if (sub) {
-            struct dirent *iface;
-            while ((iface = readdir(sub))) {
-                size_t parent_len = strlen(iface_parent);
-                if (strncmp(iface->d_name, iface_parent, parent_len) ||
-                    iface->d_name[parent_len] != ':')
-                    continue;
-                char ibase[512], value[512], driverpath[768], target[512];
-                snprintf(ibase, sizeof(ibase), "/sys/bus/usb/devices/%s", iface->d_name);
-                const char *fields[] = {"bInterfaceNumber", "bInterfaceClass",
-                                        "bInterfaceSubClass", "bInterfaceProtocol"};
-                char vals[4][32] = {{0}};
-                for (size_t i = 0; i < 4; i++) {
-                    snprintf(path, sizeof(path), "%s/%s", ibase, fields[i]);
-                    if (read_sys_attr(path, vals[i], sizeof(vals[i])) < 0)
-                        strcpy(vals[i], "?");
-                }
-                snprintf(driverpath, sizeof(driverpath), "%s/driver", ibase);
-                ssize_t len = readlink(driverpath, target, sizeof(target) - 1);
-                if (len >= 0) {
-                    target[len] = '\0';
-                    const char *slash = strrchr(target, '/');
-                    snprintf(value, sizeof(value), "%s", slash ? slash + 1 : target);
-                } else {
-                    strcpy(value, "none");
-                }
-                dual_printf("[USB] %s i%s %s/%s/%s %s\n",
-                            iface->d_name, vals[0], vals[1], vals[2], vals[3], value);
-            }
-            closedir(sub);
-        }
-        print_usb_descriptors(entry->d_name, base);
     }
     closedir(dir);
-}
-
-static void print_usb_kernel_log(void)
-{
-    char *buf = malloc(262144);
-    if (!buf) {
-        dual_printf("[USB] kernel log allocation failed\n");
-        return;
-    }
-    int n = klogctl(3, buf, 262143);
-    if (n <= 0) {
-        report_only_printf("[K] kernel log unavailable\n");
-        free(buf);
-        return;
-    }
-    buf[n] = '\0';
-    report_only_printf("[K] matching kernel log lines:\n");
-    char *save = NULL;
-    for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-        if (contains_case(line, "usb") || contains_case(line, "cdc_acm") ||
-            contains_case(line, "option") || contains_case(line, "ehci") ||
-            contains_case(line, "ohci")) {
-            report_only_printf("[K] %s\n", line);
-        }
-    }
-    free(buf);
 }
 
 static void report_qy8_usb(void)
 {
     int found = wait_usb_devices(10);
-    print_usb_inventory(1);
-    sleep(1);
-    print_usb_inventory(0);
+    print_usb_inventory();
     int downstream = count_usb_devices() > 0;
     if (downstream)
         found = 1;
-    sleep(1);
-    print_usb_kernel_log();
     dual_printf("[USB] downstream=%s wait=%s\n",
                 downstream ? "yes" : "no",
                 found ? "enumerated" : "timeout");
 }
 
-static void report_qy8_sdhi(void)
+static int print_qy8_usb_init_log(void)
 {
-    const char *device = "/sys/bus/platform/devices/ffe4c000.mmc";
-    DIR *dir = opendir("/sys/bus/platform/drivers");
-    if (!dir) {
-        dual_printf("[USB] SDHI platform driver list unavailable: %d\n", errno);
-    } else {
-        struct dirent *entry;
-        int found = 0;
-        while ((entry = readdir(dir))) {
-            if (contains_case(entry->d_name, "sdhi")) {
-                dual_printf("[USB] SDHI platform driver: %s\n", entry->d_name);
-                found = 1;
-            }
-        }
-        if (!found)
-            dual_printf("[USB] no SDHI platform driver registered\n");
-        closedir(dir);
+    char *buf = malloc(65536);
+    if (!buf) {
+        dual_printf("[USB] R8A7778 init log unavailable: out of memory\n");
+        return 0;
     }
 
-    char target[512];
-    ssize_t n = readlink("/sys/bus/platform/devices/ffe4c000.mmc/driver",
-                         target, sizeof(target) - 1);
-    if (n < 0) {
-        dual_printf("[USB] SDHI0 driver binding: none (errno=%d)\n", errno);
-    } else {
-        target[n] = '\0';
-        const char *name = strrchr(target, '/');
-        dual_printf("[USB] SDHI0 driver binding: %s\n", name ? name + 1 : target);
+    int n = klogctl(3, buf, 65535);
+    if (n <= 0) {
+        dual_printf("[USB] R8A7778 init log unavailable: %d\n", errno);
+        free(buf);
+        return 0;
     }
+    buf[n] = '\0';
 
-    char path[512];
-    snprintf(path, sizeof(path), "%s/waiting_for_supplier", device);
-    FILE *waiting = fopen(path, "r");
-    if (!waiting) {
-        dual_printf("[USB] SDHI0 waiting_for_supplier unavailable: %d\n", errno);
-    } else {
-        char value[64] = { 0 };
-        if (fgets(value, sizeof(value), waiting))
-            dual_printf("[USB] SDHI0 waiting_for_supplier: %s", value);
-        else
-            dual_printf("[USB] SDHI0 waiting_for_supplier: empty\n");
-        fclose(waiting);
+    int complete = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(buf, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        if (!strstr(line, "R8A7778 USB"))
+            continue;
+        dual_printf("[USB] kernel: %s\n", line);
+        if (strstr(line, "R8A7778 USB PHY and host setup complete"))
+            complete = 1;
     }
+    if (!complete)
+        dual_printf("[USB] R8A7778 init status not found in kernel log\n");
+    free(buf);
+    return complete;
+}
 
-    dir = opendir(device);
-    if (dir) {
-        struct dirent *entry;
-        while ((entry = readdir(dir))) {
-            if (strncmp(entry->d_name, "supplier:", 9) != 0)
-                continue;
-            snprintf(path, sizeof(path), "%s/%s", device, entry->d_name);
-            n = readlink(path, target, sizeof(target) - 1);
-            if (n < 0) {
-                dual_printf("[USB] SDHI0 %s: unavailable (%d)\n", entry->d_name, errno);
-                continue;
-            }
-            target[n] = '\0';
-            dual_printf("[USB] SDHI0 %s -> %s\n", entry->d_name, target);
-        }
-        closedir(dir);
-    }
-
-    FILE *deferred = fopen("/sys/kernel/debug/devices_deferred", "r");
-    if (!deferred) {
-        report_only_printf("[K] deferred-probe diagnostics unavailable: %d\n", errno);
+static void report_usb_mmio_block(const char *name, uint32_t base,
+                                  unsigned int size)
+{
+    int fd = open("/dev/mem", O_RDONLY | O_SYNC | O_CLOEXEC);
+    if (fd < 0) {
+        dual_printf("[USB-FAIL] %s base=%08x map failed errno=%d\n",
+                    name, base, errno);
         return;
     }
-    char line[512];
-    int found = 0;
-    while (fgets(line, sizeof(line), deferred)) {
-        if (strstr(line, "ffe4c000.mmc")) {
-            report_only_printf("[K] deferred SDHI0: %s", line);
-            found = 1;
+
+    uint32_t page = base & ~0xfffu;
+    uint8_t *map = mmap(NULL, 0x1000, PROT_READ, MAP_SHARED, fd, (off_t)page);
+    close(fd);
+    if (map == MAP_FAILED) {
+        dual_printf("[USB-FAIL] %s base=%08x mmap failed errno=%d\n",
+                    name, base, errno);
+        return;
+    }
+
+    volatile uint32_t *regs = (volatile uint32_t *)(map + (base & 0xfffu));
+    dual_printf("[USB-FAIL] %s base=%08x", name, base);
+    for (unsigned int off = 0; off < size; off += 4)
+        dual_printf(" %02x=%08x", off, regs[off / 4]);
+    dual_printf("\n");
+    munmap(map, 0x1000);
+}
+
+static void report_qy8_usb_failure(void)
+{
+    report_usb_mmio_block("USBPHY", 0xffe70800u, 0x100);
+    report_usb_mmio_block("USBMODE", 0xffe71800u, 0x100);
+    report_usb_mmio_block("HSQ", 0xffe76000u, 0x100);
+    report_usb_mmio_block("EHCI", 0xffe70000u, 0xa0);
+    report_usb_mmio_block("OHCI", 0xffe70400u, 0xa0);
+    report_usb_mmio_block("GPIO4", 0xffc44000u, 0x10);
+    int cpg_fd = open("/dev/mem", O_RDONLY | O_SYNC | O_CLOEXEC);
+    if (cpg_fd < 0) {
+        dual_printf("[USB-FAIL] CPG MSTPCR read failed errno=%d\n", errno);
+    } else {
+        volatile uint32_t *cpg = mmap(NULL, 0x1000, PROT_READ, MAP_SHARED,
+                                      cpg_fd, 0xffc80000u);
+        close(cpg_fd);
+        if (cpg == MAP_FAILED) {
+            dual_printf("[USB-FAIL] CPG MSTPCR mmap failed errno=%d\n", errno);
+        } else {
+            dual_printf("[USB-FAIL] CPG MSTPCR0=%08x MSTPCR1=%08x "
+                        "MSTPCR3=%08x MSTPCR5=%08x\n",
+                        cpg[0x30 / 4], cpg[0x34 / 4],
+                        cpg[0x3c / 4], cpg[0x54 / 4]);
+            munmap((void *)cpg, 0x1000);
         }
     }
-    fclose(deferred);
-    if (!found)
-        report_only_printf("[K] SDHI0 absent from devices_deferred\n");
+
+    char *buf = malloc(65536);
+    if (!buf) {
+        dual_printf("[USB-FAIL] dmesg filter unavailable: out of memory\n");
+        return;
+    }
+    int n = klogctl(3, buf, 65535);
+    if (n <= 0) {
+        dual_printf("[USB-FAIL] dmesg unavailable errno=%d\n", errno);
+        free(buf);
+        return;
+    }
+    buf[n] = '\0';
+    char *save = NULL;
+    for (char *line = strtok_r(buf, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        if (strstr(line, "usb") || strstr(line, "USB") ||
+            strstr(line, "ehci") || strstr(line, "EHCI") ||
+            strstr(line, "ohci") || strstr(line, "OHCI") ||
+            strstr(line, "R8A7778"))
+            dual_printf("[USB-FAIL] dmesg: %s\n", line);
+    }
+    free(buf);
 }
 
 static void copy_report_to_serial(void)
@@ -882,31 +722,61 @@ static int fat_volume_is_hulinux(const char *device)
     return !memcmp(boot + 71, "HULINUX     ", 11);
 }
 
-static int copy_usb_report_to_hulinux(void)
+static int find_hulinux_partition(char *device, size_t device_size)
 {
     DIR *dir = opendir("/dev");
-    if (!dir) {
-        dual_printf("[USB] HULINUX scan cannot open /dev: %d\n", errno);
+    if (!dir)
         return -1;
-    }
-
-    char device[512] = {0};
     struct dirent *entry;
+    int found = 0;
     while ((entry = readdir(dir))) {
         if (strncmp(entry->d_name, "mmcblk", 6) || !strstr(entry->d_name, "p"))
             continue;
         char candidate[512];
         snprintf(candidate, sizeof(candidate), "/dev/%s", entry->d_name);
         if (fat_volume_is_hulinux(candidate)) {
-            snprintf(device, sizeof(device), "%s", candidate);
+            snprintf(device, device_size, "%s", candidate);
+            found = 1;
             break;
         }
     }
     closedir(dir);
-    if (!device[0]) {
-        dual_printf("[USB] HULINUX FAT volume not found\n");
-        return -1;
+    return found;
+}
+
+static int copy_usb_report_to_hulinux(void)
+{
+    char device[512] = {0};
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    uint64_t deadline = timespec_ns(&start) + 15000000000ull;
+    dual_printf("[USB] waiting for HULINUX partition (timeout=15s, CLOCK_MONOTONIC)\n");
+    while (1) {
+        int scan = find_hulinux_partition(device, sizeof(device));
+        if (scan < 0) {
+            dual_printf("[USB] HULINUX scan cannot open /dev: %d\n", errno);
+            return -1;
+        }
+        if (scan > 0)
+            break;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (timespec_ns(&now) >= deadline) {
+            dual_printf("[USB] HULINUX FAT volume not found (CLOCK_MONOTONIC timeout)\n");
+            return -1;
+        }
+        struct timespec delay = { .tv_sec = 0, .tv_nsec = 100000000 };
+        int sleep_result;
+        do {
+            sleep_result = nanosleep(&delay, &delay);
+        } while (sleep_result < 0 && errno == EINTR);
+        if (sleep_result < 0) {
+            dual_printf("[USB] HULINUX poll wait failed: %d\n", errno);
+            return -1;
+        }
     }
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    dual_printf("[USB] HULINUX found: %s after %llu ms\n", device,
+                (unsigned long long)((timespec_ns(&now) - timespec_ns(&start)) / 1000000ull));
 
     if (mkdir("/mnt", 0755) < 0 && errno != EEXIST) {
         dual_printf("[USB] HULINUX mkdir /mnt failed: %d\n", errno);
@@ -984,11 +854,6 @@ int main(int argc, char *argv[])
     mount("proc", "/proc", "proc", 0, NULL);
     mount("sysfs", "/sys", "sysfs", 0, NULL);
     mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
-#if defined(__arm__)
-    mkdir("/sys/kernel/debug", 0755);
-    mount("debugfs", "/sys/kernel/debug", "debugfs", 0, NULL);
-#endif
-
     /* Start with the framebuffer console; QY7 switches all stdio to SCIF6. */
     int cons = open("/dev/console", O_RDWR);
     if (cons >= 0) {
@@ -1087,16 +952,18 @@ int main(int argc, char *argv[])
     report_fd = open("/tmp/usb-report.txt",
                      O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 
-    init_qy8_usb_phy();
+    int init_complete = print_qy8_usb_init_log();
     report_qy8_usb();
-    report_qy8_sdhi();
+    if (!init_complete || !usb_root_hub_present("usb1") ||
+        !usb_root_hub_present("usb2"))
+        report_qy8_usb_failure();
     copy_report_to_serial();
+    copy_usb_report_to_hulinux();
     if (report_fd >= 0) {
         close(report_fd);
         report_fd = -1;
     }
-    copy_usb_report_to_hulinux();
-    dprintf(screen_fd, "full log: /tmp/usb-report.txt\n");
+    dprintf(screen_fd, "USB report: /tmp/usb-report.txt\n");
 #endif
 
     /* Setup environment for BusyBox shell */

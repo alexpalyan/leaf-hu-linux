@@ -84,6 +84,7 @@ apt-get install -y -qq --no-install-recommends \
     xz-utils \
     make \
     python3 \
+    ca-certificates \
     file \
     patch \
     debian-ports-archive-keyring > /dev/null
@@ -229,11 +230,38 @@ build_qy8() {
     rm -rf "${BUILD_DIR}" "${INITRAMFS_ROOT}"
     mkdir -p "${INITRAMFS_ROOT}"/{bin,sbin,dev,proc,sys,tmp,etc,root}
 
-    # Fetch BusyBox for armhf
+    # Fetch the pinned Debian trixie BusyBox for armhf, with snapshot fallback.
     cd /tmp
-    apt-get download busybox-static:armhf > /dev/null 2>&1
+    BUSYBOX_DEB="/tmp/busybox-static_1.37.0-6+b9_armhf.deb"
+    BUSYBOX_URL="https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.37.0-6+b9_armhf.deb"
+    BUSYBOX_SNAPSHOT_URL="https://snapshot.debian.org/file/188a1b20b6150354ee95a5a6405d826e3e6fdaa5"
+    BUSYBOX_SHA256="8b35210e08d559ecc0ddb660dd96f6f9694f69eb27f1dc608f5eeda56d94509e"
+    python3 - "${BUSYBOX_URL}" "${BUSYBOX_SNAPSHOT_URL}" "${BUSYBOX_DEB}" "${BUSYBOX_SHA256}" <<'"'"'PY'"'"'
+import hashlib
+import shutil
+import sys
+import urllib.request
+
+primary_url, snapshot_url, target, expected = sys.argv[1:5]
+last_error = None
+for source, url in (("deb.debian.org", primary_url), ("snapshot.debian.org", snapshot_url)):
+    try:
+        with urllib.request.urlopen(url) as response, open(target, "wb") as output:
+            shutil.copyfileobj(response, output)
+        with open(target, "rb") as package:
+            actual = hashlib.sha256(package.read()).hexdigest()
+        print("[CONTAINER] busybox-static source=" + source + " sha256=" + actual)
+        if actual != expected:
+            raise ValueError("SHA-256 mismatch: " + actual)
+        break
+    except Exception as error:
+        last_error = error
+        print("[CONTAINER] busybox-static source failed: " + source + ": " + str(error), file=sys.stderr)
+else:
+    raise SystemExit("all BusyBox sources failed validation: " + str(last_error))
+PY
     mkdir -p /tmp/bb_unpack_arm
-    dpkg-deb -x busybox-static*armhf*.deb /tmp/bb_unpack_arm
+    dpkg-deb -x "${BUSYBOX_DEB}" /tmp/bb_unpack_arm
 
     BUSYBOX_BIN="$(find /tmp/bb_unpack_arm -type f -name busybox -print -quit)"
     cp "${BUSYBOX_BIN}" "${INITRAMFS_ROOT}/bin/busybox"
@@ -248,7 +276,8 @@ build_qy8() {
     install -m 755 /src/initramfs/shutdown "${INITRAMFS_ROOT}/sbin/shutdown"
 
     echo "[CONTAINER] Compiling QY8 /init..."
-    arm-linux-gnueabihf-gcc -O2 -static -Wall /src/initramfs/init.c -o "${INITRAMFS_ROOT}/init"
+    arm-linux-gnueabihf-gcc -D_TIME_BITS=64 -D_FILE_OFFSET_BITS=64 \
+        -O2 -static -Wall /src/initramfs/init.c -o "${INITRAMFS_ROOT}/init"
     mknod -m 600 "${INITRAMFS_ROOT}/dev/console" c 5 1
     mknod -m 666 "${INITRAMFS_ROOT}/dev/null" c 1 3
 

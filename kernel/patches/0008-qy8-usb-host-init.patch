@@ -1,0 +1,54 @@
+diff --git a/drivers/usb/host/Kconfig b/drivers/usb/host/Kconfig
+index 844377f..c4ec472 100644
+--- a/drivers/usb/host/Kconfig
++++ b/drivers/usb/host/Kconfig
+@@ -561,2 +561,11 @@ config USB_OHCI_HCD_PLATFORM
+ 
++config USB_QY8_R8A7778_INIT
++	bool
++	depends on ARCH_R8A7778
++	depends on USB_EHCI_HCD_PLATFORM && USB_OHCI_HCD_PLATFORM
++	default y
++	help
++	  Initialize the QY8 R8A7778 USB PHY and host buffers before
++	  either generic platform host controller starts probing.
++
+ config USB_OCTEON_OHCI
+diff --git a/drivers/usb/host/Makefile b/drivers/usb/host/Makefile
+index be4e524..049ee6c 100644
+--- a/drivers/usb/host/Makefile
++++ b/drivers/usb/host/Makefile
+@@ -39,2 +39,3 @@ obj-$(CONFIG_USB_EHCI_PCI)	+= ehci-pci.o
+ obj-$(CONFIG_USB_EHCI_HCD_PLATFORM)	+= ehci-platform.o
++obj-$(CONFIG_USB_QY8_R8A7778_INIT)	+= qy8-usb-init.o
+ obj-$(CONFIG_USB_EHCI_HCD_NPCM7XX)	+= ehci-npcm7xx.o
+diff --git a/drivers/usb/host/ehci-platform.c b/drivers/usb/host/ehci-platform.c
+index 98b0731..9819194 100644
+--- a/drivers/usb/host/ehci-platform.c
++++ b/drivers/usb/host/ehci-platform.c
+@@ -40,2 +40,4 @@
+ 
++#include "qy8-usb-init.h"
++
+ #define DRIVER_DESC "EHCI generic platform driver"
+@@ -246,2 +248,5 @@ static int ehci_platform_probe(struct platform_device *dev)
+ 		return -ENODEV;
++	err = qy8_r8a7778_usb_host_init(&dev->dev);
++	if (err)
++		return err;
+ 
+diff --git a/drivers/usb/host/ohci-platform.c b/drivers/usb/host/ohci-platform.c
+index 1cd4757..b897c4d 100644
+--- a/drivers/usb/host/ohci-platform.c
++++ b/drivers/usb/host/ohci-platform.c
+@@ -34,2 +34,4 @@
+ 
++#include "qy8-usb-init.h"
++
+ #define DRIVER_DESC "OHCI generic platform driver"
+@@ -99,2 +101,5 @@ static int ohci_platform_probe(struct platform_device *dev)
+ 		return -ENODEV;
++	err = qy8_r8a7778_usb_host_init(&dev->dev);
++	if (err)
++		return err;
+ 
