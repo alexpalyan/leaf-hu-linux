@@ -10,7 +10,6 @@
 #include <sys/wait.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
-#include <sys/klog.h>
 #include <sys/reboot.h>
 #include <signal.h>
 #include <errno.h>
@@ -21,6 +20,7 @@
 #include <time.h>
 #endif
 #if defined(__sh__)
+#include <sys/klog.h>
 static volatile sig_atomic_t power_action;
 static int screen_fd = -1;
 static void dual_printf(const char *fmt, ...);
@@ -122,6 +122,7 @@ static int read_qy7_dipsw(uint16_t *raw, uint8_t *val)
 }
 
 #elif defined(__arm__)
+static int hulinux_mounted;
 
 #define QY8_NOR_BASE          0x00000000u
 #define QY8_NOR_SECTOR_OFF    0x00100000u
@@ -380,6 +381,12 @@ static void handle_power_action(void)
 
     dual_printf("[shutdown] requested (signal %d); syncing\n", (int)action);
     sync();
+    if (hulinux_mounted) {
+        if (umount("/mnt/hulinux") == 0)
+            hulinux_mounted = 0;
+        else
+            dual_printf("[shutdown] HULINUX umount failed: %d\n", errno);
+    }
     enum qy8_nor_clear_result clear_result = qy8_clear_bmf();
     if (clear_result == QY8_NOR_CLEAR_NOT_WRITTEN) {
         dual_printf("[shutdown] nothing written; NOR guard failed; watchdog not armed\n");
@@ -413,7 +420,7 @@ static void handle_power_action(void)
         return;
     }
     /*
-     * QY8652NB Software Update (T269): WTCNT=1,250,000 with key 0x5A,
+     * QY8652NB Software Update: WTCNT=1,250,000 with key 0x5A,
      * RSTCR=0x550F4240, then WTCSR=0xA50000C0. This is the observed
      * QY8652NB Software Update watchdog restart sequence.
      */
@@ -433,25 +440,20 @@ static void init_signal_handler(int signo)
 
 static int screen_fd = -1;
 static int serial_fd = -1;
-static int report_fd = -1;
 
 static void dual_printf(const char *fmt, ...)
 {
-    va_list args, screen_args, report_args, serial_args;
+    va_list args, screen_args, serial_args;
     va_start(args, fmt);
     va_copy(screen_args, args);
-    va_copy(report_args, args);
     va_copy(serial_args, args);
     if (screen_fd >= 0)
         vdprintf(screen_fd, fmt, screen_args);
-    if (report_fd >= 0)
-        vdprintf(report_fd, fmt, report_args);
-    else if (serial_fd >= 0)
+    if (serial_fd >= 0)
         vdprintf(serial_fd, fmt, serial_args);
-    if (screen_fd < 0 && report_fd < 0 && serial_fd < 0)
+    if (screen_fd < 0 && serial_fd < 0)
         vprintf(fmt, args);
     va_end(serial_args);
-    va_end(report_args);
     va_end(screen_args);
     va_end(args);
 }
@@ -475,56 +477,6 @@ static uint64_t timespec_ns(const struct timespec *ts)
     return (uint64_t)ts->tv_sec * 1000000000ull + (uint64_t)ts->tv_nsec;
 }
 
-static int count_usb_devices(void)
-{
-    DIR *dir = opendir("/sys/bus/usb/devices");
-    if (!dir)
-        return 0;
-    int count = 0;
-    struct dirent *entry;
-    while ((entry = readdir(dir))) {
-        if (strchr(entry->d_name, ':') || !strchr(entry->d_name, '-'))
-            continue;
-        char path[512], value[64], product[64];
-        snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/idVendor", entry->d_name);
-        if (read_sys_attr(path, value, sizeof(value)) < 0)
-            continue;
-        snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/idProduct", entry->d_name);
-        if (read_sys_attr(path, product, sizeof(product)) < 0)
-            continue;
-        snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/descriptors", entry->d_name);
-        FILE *descriptors = fopen(path, "rb");
-        if (descriptors) {
-            fclose(descriptors);
-            count++;
-        }
-    }
-    closedir(dir);
-    return count;
-}
-
-static int usb_root_hub_present(const char *name)
-{
-    char path[128];
-    struct stat st;
-
-    snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s", name);
-    return stat(path, &st) == 0;
-}
-
-static int wait_usb_devices(unsigned int seconds)
-{
-    for (unsigned int elapsed = 0; elapsed <= seconds; elapsed++) {
-        if (count_usb_devices() > 0) {
-            sleep(1);
-            return 1;
-        }
-        if (elapsed < seconds)
-            sleep(1);
-    }
-    return 0;
-}
-
 static void print_usb_inventory(void)
 {
     DIR *dir = opendir("/sys/bus/usb/devices");
@@ -534,7 +486,8 @@ static void print_usb_inventory(void)
     }
 
     struct dirent *entry;
-    while ((entry = readdir(dir))) {
+    int count = 0;
+    while (count < 6 && (entry = readdir(dir))) {
         if (strchr(entry->d_name, ':'))
             continue;
         if (strncmp(entry->d_name, "usb", 3) && !strchr(entry->d_name, '-'))
@@ -549,162 +502,11 @@ static void print_usb_inventory(void)
         if (read_sys_attr(path, product_id, sizeof(product_id)) < 0)
             strcpy(product_id, "????");
 
-        dual_printf("[USB] %s %s:%s", entry->d_name, vendor, product_id);
-        const char *attrs[] = {"manufacturer", "product", "speed"};
-        const char *labels[] = {"mfr", "prod", "speed"};
-        for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {
-            char value[128];
-            snprintf(path, sizeof(path), "%s/%s", base, attrs[i]);
-            if (read_sys_attr(path, value, sizeof(value)) == 0)
-                dual_printf(" %s=%s", labels[i], value);
-        }
-        dual_printf("\n");
+        dual_printf("%s%s:%s", count++ ? " " : "[USB] ", vendor, product_id);
     }
     closedir(dir);
-}
-
-static void report_qy8_usb(void)
-{
-    int found = wait_usb_devices(10);
-    print_usb_inventory();
-    int downstream = count_usb_devices() > 0;
-    if (downstream)
-        found = 1;
-    dual_printf("[USB] downstream=%s wait=%s\n",
-                downstream ? "yes" : "no",
-                found ? "enumerated" : "timeout");
-}
-
-static int print_qy8_usb_init_log(void)
-{
-    char *buf = malloc(65536);
-    if (!buf) {
-        dual_printf("[USB] R8A7778 init log unavailable: out of memory\n");
-        return 0;
-    }
-
-    int n = klogctl(3, buf, 65535);
-    if (n <= 0) {
-        dual_printf("[USB] R8A7778 init log unavailable: %d\n", errno);
-        free(buf);
-        return 0;
-    }
-    buf[n] = '\0';
-
-    int complete = 0;
-    char *save = NULL;
-    for (char *line = strtok_r(buf, "\n", &save); line;
-         line = strtok_r(NULL, "\n", &save)) {
-        if (!strstr(line, "R8A7778 USB"))
-            continue;
-        dual_printf("[USB] kernel: %s\n", line);
-        if (strstr(line, "R8A7778 USB PHY and host setup complete"))
-            complete = 1;
-    }
-    if (!complete)
-        dual_printf("[USB] R8A7778 init status not found in kernel log\n");
-    free(buf);
-    return complete;
-}
-
-static void report_usb_mmio_block(const char *name, uint32_t base,
-                                  unsigned int size)
-{
-    int fd = open("/dev/mem", O_RDONLY | O_SYNC | O_CLOEXEC);
-    if (fd < 0) {
-        dual_printf("[USB-FAIL] %s base=%08x map failed errno=%d\n",
-                    name, base, errno);
-        return;
-    }
-
-    uint32_t page = base & ~0xfffu;
-    uint8_t *map = mmap(NULL, 0x1000, PROT_READ, MAP_SHARED, fd, (off_t)page);
-    close(fd);
-    if (map == MAP_FAILED) {
-        dual_printf("[USB-FAIL] %s base=%08x mmap failed errno=%d\n",
-                    name, base, errno);
-        return;
-    }
-
-    volatile uint32_t *regs = (volatile uint32_t *)(map + (base & 0xfffu));
-    dual_printf("[USB-FAIL] %s base=%08x", name, base);
-    for (unsigned int off = 0; off < size; off += 4)
-        dual_printf(" %02x=%08x", off, regs[off / 4]);
-    dual_printf("\n");
-    munmap(map, 0x1000);
-}
-
-static void report_qy8_usb_failure(void)
-{
-    report_usb_mmio_block("USBPHY", 0xffe70800u, 0x100);
-    report_usb_mmio_block("USBMODE", 0xffe71800u, 0x100);
-    report_usb_mmio_block("HSQ", 0xffe76000u, 0x100);
-    report_usb_mmio_block("EHCI", 0xffe70000u, 0xa0);
-    report_usb_mmio_block("OHCI", 0xffe70400u, 0xa0);
-    report_usb_mmio_block("GPIO4", 0xffc44000u, 0x10);
-    int cpg_fd = open("/dev/mem", O_RDONLY | O_SYNC | O_CLOEXEC);
-    if (cpg_fd < 0) {
-        dual_printf("[USB-FAIL] CPG MSTPCR read failed errno=%d\n", errno);
-    } else {
-        volatile uint32_t *cpg = mmap(NULL, 0x1000, PROT_READ, MAP_SHARED,
-                                      cpg_fd, 0xffc80000u);
-        close(cpg_fd);
-        if (cpg == MAP_FAILED) {
-            dual_printf("[USB-FAIL] CPG MSTPCR mmap failed errno=%d\n", errno);
-        } else {
-            dual_printf("[USB-FAIL] CPG MSTPCR0=%08x MSTPCR1=%08x "
-                        "MSTPCR3=%08x MSTPCR5=%08x\n",
-                        cpg[0x30 / 4], cpg[0x34 / 4],
-                        cpg[0x3c / 4], cpg[0x54 / 4]);
-            munmap((void *)cpg, 0x1000);
-        }
-    }
-
-    char *buf = malloc(65536);
-    if (!buf) {
-        dual_printf("[USB-FAIL] dmesg filter unavailable: out of memory\n");
-        return;
-    }
-    int n = klogctl(3, buf, 65535);
-    if (n <= 0) {
-        dual_printf("[USB-FAIL] dmesg unavailable errno=%d\n", errno);
-        free(buf);
-        return;
-    }
-    buf[n] = '\0';
-    char *save = NULL;
-    for (char *line = strtok_r(buf, "\n", &save); line;
-         line = strtok_r(NULL, "\n", &save)) {
-        if (strstr(line, "usb") || strstr(line, "USB") ||
-            strstr(line, "ehci") || strstr(line, "EHCI") ||
-            strstr(line, "ohci") || strstr(line, "OHCI") ||
-            strstr(line, "R8A7778"))
-            dual_printf("[USB-FAIL] dmesg: %s\n", line);
-    }
-    free(buf);
-}
-
-static void copy_report_to_serial(void)
-{
-    if (report_fd < 0 || serial_fd < 0)
-        return;
-    fsync(report_fd);
-    if (lseek(report_fd, 0, SEEK_SET) < 0)
-        return;
-    char buf[512];
-    ssize_t n;
-    while ((n = read(report_fd, buf, sizeof(buf))) > 0) {
-        ssize_t off = 0;
-        while (off < n) {
-            ssize_t written = write(serial_fd, buf + off, (size_t)(n - off));
-            if (written < 0) {
-                if (errno == EINTR)
-                    continue;
-                return;
-            }
-            off += written;
-        }
-    }
+    if (count)
+        dual_printf("\n");
 }
 
 static int fat_volume_is_hulinux(const char *device)
@@ -744,24 +546,23 @@ static int find_hulinux_partition(char *device, size_t device_size)
     return found;
 }
 
-static int copy_usb_report_to_hulinux(void)
+static int mount_hulinux(void)
 {
     char device[512] = {0};
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
     uint64_t deadline = timespec_ns(&start) + 15000000000ull;
-    dual_printf("[USB] waiting for HULINUX partition (timeout=15s, CLOCK_MONOTONIC)\n");
     while (1) {
         int scan = find_hulinux_partition(device, sizeof(device));
         if (scan < 0) {
-            dual_printf("[USB] HULINUX scan cannot open /dev: %d\n", errno);
+            dual_printf("HULINUX scan cannot open /dev: %d\n", errno);
             return -1;
         }
         if (scan > 0)
             break;
         clock_gettime(CLOCK_MONOTONIC, &now);
         if (timespec_ns(&now) >= deadline) {
-            dual_printf("[USB] HULINUX FAT volume not found (CLOCK_MONOTONIC timeout)\n");
+            dual_printf("HULINUX not found\n");
             return -1;
         }
         struct timespec delay = { .tv_sec = 0, .tv_nsec = 100000000 };
@@ -770,75 +571,30 @@ static int copy_usb_report_to_hulinux(void)
             sleep_result = nanosleep(&delay, &delay);
         } while (sleep_result < 0 && errno == EINTR);
         if (sleep_result < 0) {
-            dual_printf("[USB] HULINUX poll wait failed: %d\n", errno);
+            dual_printf("HULINUX poll wait failed: %d\n", errno);
             return -1;
         }
     }
     clock_gettime(CLOCK_MONOTONIC, &now);
-    dual_printf("[USB] HULINUX found: %s after %llu ms\n", device,
+    dual_printf("HULINUX found: %s after %llu ms\n", device,
                 (unsigned long long)((timespec_ns(&now) - timespec_ns(&start)) / 1000000ull));
 
     if (mkdir("/mnt", 0755) < 0 && errno != EEXIST) {
-        dual_printf("[USB] HULINUX mkdir /mnt failed: %d\n", errno);
+        dual_printf("HULINUX mkdir /mnt failed: %d\n", errno);
         return -1;
     }
     if (mkdir("/mnt/hulinux", 0755) < 0 && errno != EEXIST) {
-        dual_printf("[USB] HULINUX mkdir failed: %d\n", errno);
+        dual_printf("HULINUX mkdir failed: %d\n", errno);
         return -1;
     }
     if (mount(device, "/mnt/hulinux", "vfat", 0, "utf8") < 0) {
-        dual_printf("[USB] HULINUX mount %s failed: %d\n", device, errno);
+        dual_printf("HULINUX mount %s failed: %d\n", device, errno);
         return -1;
     }
 
-    char target[256] = {0};
-    unsigned int run;
-    for (run = 1; run < 1000000; run++) {
-        snprintf(target, sizeof(target), "/mnt/hulinux/usb-report-%06u.txt", run);
-        if (access(target, F_OK) < 0 && errno == ENOENT)
-            break;
-    }
-    int result = -1;
-    int in = open("/tmp/usb-report.txt", O_RDONLY | O_CLOEXEC);
-    int out = run < 1000000 ? open(target, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644) : -1;
-    if (in < 0 || out < 0) {
-        dual_printf("[USB] HULINUX report copy open failed: %d\n", errno);
-    } else {
-        char buf[4096];
-        ssize_t n;
-        result = 0;
-        while ((n = read(in, buf, sizeof(buf))) > 0) {
-            ssize_t off = 0;
-            while (off < n) {
-                ssize_t written = write(out, buf + off, (size_t)(n - off));
-                if (written < 0 && errno == EINTR)
-                    continue;
-                if (written <= 0) {
-                    result = -1;
-                    break;
-                }
-                off += written;
-            }
-            if (result < 0)
-                break;
-        }
-        if (n < 0 || fsync(out) < 0)
-            result = -1;
-    }
-    if (in >= 0)
-        close(in);
-    if (out >= 0)
-        close(out);
-    sync();
-    if (umount("/mnt/hulinux") < 0) {
-        dual_printf("[USB] HULINUX umount failed: %d\n", errno);
-        return -1;
-    }
-    if (result == 0)
-        dual_printf("[USB] report saved: usb-report-%06u.txt (run %u)\n", run, run);
-    else
-        dual_printf("[USB] report copy failed\n");
-    return result;
+    hulinux_mounted = 1;
+    dual_printf("HULINUX mounted\n");
+    return 0;
 }
 
 #endif
@@ -949,26 +705,17 @@ int main(int argc, char *argv[])
 
     screen_fd = open("/dev/tty0", O_WRONLY | O_NOCTTY | O_CLOEXEC);
     serial_fd = open("/dev/ttySC0", O_WRONLY | O_NOCTTY | O_CLOEXEC);
-    report_fd = open("/tmp/usb-report.txt",
-                     O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-
-    int init_complete = print_qy8_usb_init_log();
-    report_qy8_usb();
-    if (!init_complete || !usb_root_hub_present("usb1") ||
-        !usb_root_hub_present("usb2"))
-        report_qy8_usb_failure();
-    copy_report_to_serial();
-    copy_usb_report_to_hulinux();
-    if (report_fd >= 0) {
-        close(report_fd);
-        report_fd = -1;
-    }
-    dprintf(screen_fd, "USB report: /tmp/usb-report.txt\n");
+    mount_hulinux();
+    print_usb_inventory();
 #endif
 
     /* Setup environment for BusyBox shell */
     setenv("HOME", "/", 1);
     setenv("PATH", "/sbin:/bin", 1);
+#if defined(__arm__)
+    if (hulinux_mounted)
+        setenv("PATH", "/sbin:/bin:/mnt/hulinux/bin", 1);
+#endif
     setenv("TERM", "linux", 1);
     setenv("PS1", "/ # ", 1);
 

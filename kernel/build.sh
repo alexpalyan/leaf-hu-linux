@@ -176,7 +176,8 @@ build_qy7() {
     sh4-linux-gnu-gcc -O2 -static -Wall /src/initramfs/panelctl.c -o "${INITRAMFS_ROOT}/bin/panelctl"
 
     echo "[CONTAINER] Compiling QY7 /init..."
-    sh4-linux-gnu-gcc -O2 -static -Wall /src/initramfs/init.c -o "${INITRAMFS_ROOT}/init"
+    sh4-linux-gnu-gcc -O2 -static -Wall \
+        /src/initramfs/init.c -o "${INITRAMFS_ROOT}/init"
     mknod -m 600 "${INITRAMFS_ROOT}/dev/console" c 5 1
     mknod -m 666 "${INITRAMFS_ROOT}/dev/null" c 1 3
 
@@ -270,7 +271,8 @@ PY
                echo env expr false find free grep head hexdump hostname id kill ln \
                ls md5sum mkdir mknod mktemp mount mv pidof ping printenv printf ps \
                pwd readlink reboot rm rmdir sed sh sha256sum sleep sort stat sync \
-               tail tar test touch tr true umount uname uniq uptime vi wc which whoami; do
+               tail tar test touch tr true umount uname uniq uptime vi wc which whoami \
+               ifconfig route ip microcom stty nc; do
         ln -sf busybox "${INITRAMFS_ROOT}/bin/${app}"
     done
     install -m 755 /src/initramfs/shutdown "${INITRAMFS_ROOT}/sbin/shutdown"

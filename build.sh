@@ -51,6 +51,44 @@ echo ""
 echo "[3/4] Building Clarion Unified Linux Kernels (arch/sh & arch/arm)..."
 OUT_DIR="${OUT_DIR}" "${SCRIPT_DIR}/kernel/build.sh" all
 
+# Build static QY8 PPP tools before populating HULINUX.
+PPP_ARCHIVE="${CACHE_DIR}/ppp-2.5.2.tar.gz"
+PPP_SHA256=d7457f0ff409cb2d7a0d8382ef6302520d664895ac5568cb3dce727d71a2a1f5
+if [ ! -f "${PPP_ARCHIVE}" ]; then
+    curl -fL https://github.com/ppp-project/ppp/archive/v2.5.2.tar.gz -o "${PPP_ARCHIVE}.tmp"
+    echo "${PPP_SHA256}  ${PPP_ARCHIVE}.tmp" | shasum -a 256 -c -
+    mv "${PPP_ARCHIVE}.tmp" "${PPP_ARCHIVE}"
+fi
+echo "${PPP_SHA256}  ${PPP_ARCHIVE}" | shasum -a 256 -c -
+
+docker run --rm -v "${PPP_ARCHIVE}:/ppp.tar.gz:ro" -v "${WORK_DIR}:/work" \
+    -e SOURCE_DATE_EPOCH debian:bookworm-slim bash -c '
+    set -euo pipefail
+    export DEBIAN_FRONTEND=noninteractive
+    dpkg --add-architecture armhf
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends gcc gcc-arm-linux-gnueabihf \
+        libc6-dev-armhf-cross libcrypt-dev:armhf make autoconf automake \
+        autoconf-archive libtool pkg-config
+    cd /tmp
+    tar -xzf /ppp.tar.gz
+    cd ppp-2.5.2
+    ./autogen.sh
+    CC=arm-linux-gnueabihf-gcc LDFLAGS=-static ./configure \
+        --build="$(gcc -dumpmachine)" --host=arm-linux-gnueabihf \
+        --disable-shared --enable-static --disable-plugins --without-openssl \
+        --disable-eaptls --disable-peap
+    make -C pppd LDFLAGS="-static" pppd_LDFLAGS="-all-static" pppd
+    make -C chat LDFLAGS="-all-static" chat
+    for tool in pppd chat; do
+        arm-linux-gnueabihf-strip -o "/work/$tool" "$tool/$tool"
+        if arm-linux-gnueabihf-readelf -l "/work/$tool" | grep -q INTERP; then
+            echo "$tool requires a dynamic loader" >&2
+            exit 1
+        fi
+    done
+'
+
 # 4. Format standalone FAT32 volume (HULINUX, 256 MiB)
 echo ""
 echo "[4/4] Formatting standalone FAT32 volume 'HULINUX' (256 MiB)..."
@@ -73,9 +111,11 @@ docker run --rm -v "${WORK_DIR}:/work" debian:sid-slim bash -c '
     apt-get update -qq
     apt-get install -y -qq --no-install-recommends dosfstools mtools >/dev/null
     truncate -s 256M /work/fat32_hulinux.img
-    touch -d "@${SOURCE_DATE_EPOCH}" /work/README.txt
+    touch -d "@${SOURCE_DATE_EPOCH}" /work/README.txt /work/pppd /work/chat
     mkfs.vfat -F 32 -n "HULINUX" -i 434C4152 --invariant /work/fat32_hulinux.img
     mcopy -m -i /work/fat32_hulinux.img /work/README.txt ::README.txt
+    mmd -i /work/fat32_hulinux.img ::/bin
+    mcopy -m -i /work/fat32_hulinux.img /work/pppd /work/chat ::/bin/
 '
 
 # 5. Assemble unified SD card image

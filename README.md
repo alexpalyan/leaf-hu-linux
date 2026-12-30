@@ -122,6 +122,14 @@ send a photo.
 
 USB devices are visible in `dmesg` and at `/sys/bus/usb/devices/*/idVendor` and `idProduct`.
 
+### QY8 networking
+
+QY8 supports IPv4 and asynchronous PPP over serial ports. When QY8 finds
+`HULINUX`, it keeps the volume mounted at `/mnt/hulinux` until shutdown.
+The shell finds the static armhf tools `pppd` and `chat` in
+`/mnt/hulinux/bin`. Use `ifconfig`, `route` or `ip` to inspect interfaces
+and routes. The shell also works without the volume.
+
 ### QY7 shell console
 
 The QY7 shell uses SCIF6 exclusively for stdin, stdout, and stderr through
