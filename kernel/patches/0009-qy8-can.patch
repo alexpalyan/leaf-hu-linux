@@ -1,0 +1,16 @@
+--- a/drivers/net/can/Kconfig
++++ b/drivers/net/can/Kconfig
+@@ -69 +69,7 @@
++config CAN_QY8
++	bool "Clarion QY8 mailbox CAN"
++	depends on ARCH_R8A7778 && CAN_DEV=y
++	help
++	  Use normal mailboxes on the Clarion QY8 CAN controller.
++
+ config CAN_CALC_BITTIMING
+--- a/drivers/net/can/Makefile
++++ b/drivers/net/can/Makefile
+@@ -6,2 +6,3 @@
++obj-$(CONFIG_CAN_QY8)		+= qy8_can.o
+ obj-$(CONFIG_CAN_VCAN)		+= vcan.o
+ obj-$(CONFIG_CAN_VXCAN)		+= vxcan.o

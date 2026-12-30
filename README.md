@@ -130,6 +130,28 @@ The shell finds the static armhf tools `pppd` and `chat` in
 `/mnt/hulinux/bin`. Use `ifconfig`, `route` or `ip` to inspect interfaces
 and routes. The shell also works without the volume.
 
+### QY8 SocketCAN
+
+With HULINUX mounted, use the full iproute2 binary by path because BusyBox
+comes first in the shell search path. On an authorized test bench:
+
+```sh
+/mnt/hulinux/bin/ip link set can0 up
+/mnt/hulinux/bin/ip -details -statistics link show can0
+candump can0
+# From another shell on the bench:
+cansend can0 603#0102030405060708
+/mnt/hulinux/bin/ip link set can0 down
+```
+
+The fixed stock timing is nominally 500 kbit/s (inferred). See
+`/mnt/hulinux/bin/ip -d link show can0` for the clock-derived rate.
+The controller accepts Classical CAN standard data frames. RX defaults to
+exact IDs `0x683 0x6A8 0x6AC 0x747 0x6D1`. Override the list with the kernel
+argument `qy8_can.rx_ids=0x683,0x747` (up to 32 IDs). TX uses mailbox 63
+with one outstanding frame. The interface is active and may acknowledge
+traffic. There is no listen-only or accept-all mode.
+
 ### QY7 shell console
 
 The QY7 shell uses SCIF6 exclusively for stdin, stdout, and stderr through

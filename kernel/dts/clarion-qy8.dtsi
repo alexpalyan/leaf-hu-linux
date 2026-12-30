@@ -92,6 +92,14 @@
 			      <0xfe430000 0x100>;
 		};
 
+		can@fffd1000 {
+			compatible = "clarion,qy8-can";
+			reg = <0xfffd1000 0x1000>;
+			interrupt-parent = <&gic>;
+			interrupts = <0 83 4>; /* GIC_SPI 83 IRQ_TYPE_LEVEL_HIGH */
+			clocks = <&p_clk>;
+		};
+
 		tmu0: timer@ffd80000 {
 			compatible = "renesas,tmu-r8a7778", "renesas,tmu";
 			reg = <0xffd80000 0x30>;
