@@ -23,6 +23,8 @@
 #include <linux/shdma-base.h>
 #include <linux/slab.h>
 
+#include "../dmaengine.h"
+
 /* Per-channel registers. */
 #define HPB_DMAE_DSAR0		0x00
 #define HPB_DMAE_DDAR0		0x04
@@ -122,6 +124,8 @@ typedef struct dma_async_tx_descriptor *(*hpb_prep_slave_sg_fn)(
 
 struct hpb_dmae_device {
 	struct shdma_dev shdma_dev;
+	struct dma_device serial;
+	int serial_irq;
 	spinlock_t reg_lock;
 	spinlock_t arb_lock;
 	const struct hpb_dmae_of_data *of_data;
@@ -235,7 +239,11 @@ static bool hpb_dmae_irq_status(struct hpb_dmae_device *hpbdev,
 static void hpb_dmae_irq_clear(struct hpb_dmae_device *hpbdev,
 			       unsigned int hw_ch)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&hpbdev->reg_lock, flags);
 	iowrite32(BIT(hw_ch), hpbdev->comm_reg + HPB_DMAE_DINTCR0);
+	spin_unlock_irqrestore(&hpbdev->reg_lock, flags);
 }
 
 static void hpb_dmae_irq_enable(struct hpb_dmae_device *hpbdev,
@@ -619,6 +627,314 @@ static int hpb_dmae_chan_probe(struct hpb_dmae_device *hpbdev,
 	return 0;
 }
 
+/*
+ * HSCIF uses independent physical channels. Keep the SDHI aliases and
+ * shdma's whole-descriptor completion rules on their own DMA device.
+ * Each serial channel accepts one outstanding descriptor.
+ */
+#define HSCIF_RX	16
+#define HSCIF_TX	17
+#define RX_PLANE	128
+#define RX_RING		(2 * RX_PLANE)
+#define DSTSR_NDP0	BIT(5)
+#define DCMDR_DNXT	BIT(1)
+
+struct hpb_serial {
+	struct dma_chan chan;
+	struct dma_async_tx_descriptor desc;
+	struct hpb_dmae_device *hpb;
+	void __iomem *base;
+	struct tasklet_struct tasklet;
+	unsigned int number;
+	dma_addr_t addr;
+	u32 length;
+	u32 residue;
+	bool submitted;
+	bool running;
+};
+
+static struct hpb_serial *to_serial(struct dma_chan *chan)
+{
+	return container_of(chan, struct hpb_serial, chan);
+}
+
+static void serial_mask(struct hpb_serial *c, bool enable)
+{
+	void __iomem *reg = c->hpb->comm_reg + HPB_DMAE_DINTMR0;
+	u32 mask;
+
+	lockdep_assert_held(&c->hpb->reg_lock);
+	mask = ioread32(reg);
+	iowrite32(enable ? mask | BIT(c->number) : mask & ~BIT(c->number), reg);
+}
+
+static void serial_callback(struct tasklet_struct *t)
+{
+	struct hpb_serial *c = from_tasklet(c, t, tasklet);
+	struct dmaengine_desc_callback cb;
+	unsigned long flags;
+
+	spin_lock_irqsave(&c->hpb->reg_lock, flags);
+	if (!c->running) {
+		spin_unlock_irqrestore(&c->hpb->reg_lock, flags);
+		return;
+	}
+	dmaengine_desc_get_callback(&c->desc, &cb);
+	if (c->number == HSCIF_TX) {
+		dma_cookie_complete(&c->desc);
+		c->running = false;
+	}
+	spin_unlock_irqrestore(&c->hpb->reg_lock, flags);
+	dmaengine_desc_callback_invoke(&cb, NULL);
+}
+
+static irqreturn_t serial_irq(int irq, void *data)
+{
+	struct hpb_serial *c = data;
+	struct hpb_dmae_device *hpb = c->hpb;
+	unsigned long flags;
+	u32 status, left;
+
+	spin_lock_irqsave(&hpb->reg_lock, flags);
+	if (!c->running || !hpb_dmae_irq_status(hpb, c->number)) {
+		spin_unlock_irqrestore(&hpb->reg_lock, flags);
+		return IRQ_NONE;
+	}
+	serial_mask(c, false);
+	iowrite32(BIT(c->number), hpb->comm_reg + HPB_DMAE_DINTCR0);
+	if (c->number == HSCIF_RX) {
+		/* NDP identifies the NEXT plane. Sample both registers again
+		 * if a full plane rolled over during the read. Idle IRQs leave
+		 * the cursor inside the same plane.
+		 */
+		status = ioread32(c->base + HPB_DMAE_DSTSR);
+		left = ioread32(c->base + HPB_DMAE_DTCSR);
+		if ((status ^ ioread32(c->base + HPB_DMAE_DSTSR)) & DSTSR_NDP0) {
+			status ^= DSTSR_NDP0;
+			left = ioread32(c->base + HPB_DMAE_DTCSR);
+		}
+		c->residue = min_t(u32, left, RX_PLANE);
+		if (!(status & DSTSR_NDP0))
+			c->residue += RX_PLANE;
+		iowrite32(DCMDR_DNXT, c->base + HPB_DMAE_DCMDR);
+		serial_mask(c, true);
+	} else {
+		c->residue = 0;
+	}
+	tasklet_schedule(&c->tasklet);
+	spin_unlock_irqrestore(&hpb->reg_lock, flags);
+	return IRQ_HANDLED;
+}
+
+static dma_cookie_t serial_submit(struct dma_async_tx_descriptor *desc)
+{
+	struct hpb_serial *c = to_serial(desc->chan);
+	unsigned long flags;
+	dma_cookie_t cookie;
+
+	spin_lock_irqsave(&c->hpb->reg_lock, flags);
+	cookie = dma_cookie_assign(desc);
+	c->submitted = true;
+	spin_unlock_irqrestore(&c->hpb->reg_lock, flags);
+	return cookie;
+}
+
+static struct dma_async_tx_descriptor *
+serial_prepare(struct hpb_serial *c, dma_addr_t addr, size_t len,
+	       unsigned long flags)
+{
+	if (READ_ONCE(c->submitted) || READ_ONCE(c->running) ||
+	    !len || len > HPB_DMA_TCR_MAX ||
+	    upper_32_bits(addr))
+		return NULL;
+
+	c->addr = addr;
+	c->length = len;
+	memset(&c->desc, 0, sizeof(c->desc));
+	dma_async_tx_descriptor_init(&c->desc, &c->chan);
+	c->desc.flags = flags;
+	c->desc.tx_submit = serial_submit;
+	return &c->desc;
+}
+
+static struct dma_async_tx_descriptor *
+serial_cyclic(struct dma_chan *chan, dma_addr_t addr, size_t len, size_t period,
+	      enum dma_transfer_direction dir, unsigned long flags)
+{
+	struct hpb_serial *c = to_serial(chan);
+
+	if (c->number != HSCIF_RX || dir != DMA_DEV_TO_MEM ||
+	    len != RX_RING || period != RX_PLANE)
+		return NULL;
+	return serial_prepare(c, addr, len, flags);
+}
+
+static struct dma_async_tx_descriptor *
+serial_sg(struct dma_chan *chan, struct scatterlist *sg, unsigned int n,
+	  enum dma_transfer_direction dir, unsigned long flags, void *ctx)
+{
+	struct hpb_serial *c = to_serial(chan);
+
+	if (c->number != HSCIF_TX || dir != DMA_MEM_TO_DEV || n != 1)
+		return NULL;
+	return serial_prepare(c, sg_dma_address(sg), sg_dma_len(sg), flags);
+}
+
+static void serial_issue(struct dma_chan *chan)
+{
+	struct hpb_serial *c = to_serial(chan);
+	unsigned long flags;
+	void __iomem *base = c->base;
+	int i;
+
+	spin_lock_irqsave(&c->hpb->reg_lock, flags);
+	if (!c->submitted)
+		goto out;
+	c->submitted = false;
+	c->running = true;
+	c->residue = c->length;
+	serial_mask(c, false);
+	iowrite32(BIT(c->number), c->hpb->comm_reg + HPB_DMAE_DINTCR0);
+	if (c->number == HSCIF_RX) {
+		for (i = 0; i < 2; i++) {
+			void __iomem *plane = base + i * 12;
+
+			iowrite32(0xffe48014, plane + HPB_DMAE_DSAR0);
+			iowrite32(c->addr + i * RX_PLANE, plane + HPB_DMAE_DDAR0);
+			iowrite32(RX_PLANE, plane + HPB_DMAE_DTCR0);
+		}
+	} else {
+		iowrite32(c->addr, base + HPB_DMAE_DSAR0);
+		iowrite32(0xffe4800c, base + HPB_DMAE_DDAR0);
+		iowrite32(c->length, base + HPB_DMAE_DTCR0);
+	}
+	iowrite32(0, base + HPB_DMAE_DPTR);
+	iowrite32(c->number == HSCIF_RX ? 0x52000 : 0x20, base + HPB_DMAE_DCR);
+	/* The short TX can finish before DMEN returns. DINTSR latches
+	 * completion even while the common interrupt mask is clear.
+	 */
+	dma_wmb();
+	iowrite32(HPB_DMAE_DCMDR_DMEN, base + HPB_DMAE_DCMDR);
+	serial_mask(c, true);
+out:
+	spin_unlock_irqrestore(&c->hpb->reg_lock, flags);
+}
+
+static enum dma_status serial_status(struct dma_chan *chan, dma_cookie_t cookie,
+				     struct dma_tx_state *state)
+{
+	struct hpb_serial *c = to_serial(chan);
+	enum dma_status status;
+	unsigned long flags;
+
+	spin_lock_irqsave(&c->hpb->reg_lock, flags);
+	status = dma_cookie_status(chan, cookie, state);
+	if (state && status == DMA_IN_PROGRESS)
+		dma_set_residue(state, c->residue);
+	spin_unlock_irqrestore(&c->hpb->reg_lock, flags);
+	return status;
+}
+
+static int serial_terminate(struct dma_chan *chan)
+{
+	struct hpb_serial *c = to_serial(chan);
+	unsigned long flags;
+
+	spin_lock_irqsave(&c->hpb->reg_lock, flags);
+	serial_mask(c, false);
+	if (c->running) {
+		iowrite32(HPB_DMAE_DCMDR_DQEND, c->base + HPB_DMAE_DCMDR);
+		iowrite32(HPB_DMAE_DSTPR_DMSTP, c->base + HPB_DMAE_DSTPR);
+	}
+	iowrite32(BIT(c->number), c->hpb->comm_reg + HPB_DMAE_DINTCR0);
+	c->running = false;
+	c->submitted = false;
+	spin_unlock_irqrestore(&c->hpb->reg_lock, flags);
+	return 0;
+}
+
+static void serial_sync(struct dma_chan *chan)
+{
+	struct hpb_serial *c = to_serial(chan);
+
+	synchronize_irq(c->hpb->serial_irq);
+	tasklet_kill(&c->tasklet);
+}
+
+static void serial_free(struct dma_chan *chan)
+{
+	serial_terminate(chan);
+	serial_sync(chan);
+}
+
+static struct dma_chan *hpb_xlate(struct of_phandle_args *spec, struct of_dma *ofdma)
+{
+	struct hpb_dmae_device *hpb = ofdma->of_dma_data;
+	struct dma_chan *chan;
+
+	if (spec->args_count != 1)
+		return NULL;
+	if (spec->args[0] < 2) {
+		struct of_dma sdhi = { .of_dma_data = &hpb->shdma_dev.dma_dev };
+
+		return of_dma_xlate_by_chan_id(spec, &sdhi);
+	}
+	list_for_each_entry(chan, &hpb->serial.channels, device_node)
+		if (to_serial(chan)->number == spec->args[0])
+			return dma_get_slave_channel(chan);
+	return NULL;
+}
+
+static int hpb_serial_register(struct platform_device *pdev,
+			       struct hpb_dmae_device *hpb)
+{
+	struct dma_device *d = &hpb->serial;
+	int i, ret;
+
+	INIT_LIST_HEAD(&d->channels);
+	hpb->serial_irq = -ENXIO;
+	if (of_property_match_string(pdev->dev.of_node, "interrupt-names",
+				     "channel16-17") < 0)
+		return 0;
+	hpb->serial_irq = platform_get_irq_byname(pdev, "channel16-17");
+	if (hpb->serial_irq < 0)
+		return hpb->serial_irq;
+
+	d->dev = &pdev->dev;
+	dma_cap_set(DMA_SLAVE, d->cap_mask);
+	dma_cap_set(DMA_CYCLIC, d->cap_mask);
+	dma_cap_set(DMA_PRIVATE, d->cap_mask);
+	d->src_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_1_BYTE);
+	d->dst_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_1_BYTE);
+	d->directions = BIT(DMA_MEM_TO_DEV) | BIT(DMA_DEV_TO_MEM);
+	d->residue_granularity = DMA_RESIDUE_GRANULARITY_BURST;
+	d->device_prep_slave_sg = serial_sg;
+	d->device_prep_dma_cyclic = serial_cyclic;
+	d->device_issue_pending = serial_issue;
+	d->device_tx_status = serial_status;
+	d->device_terminate_all = serial_terminate;
+	d->device_synchronize = serial_sync;
+	d->device_free_chan_resources = serial_free;
+	for (i = HSCIF_RX; i <= HSCIF_TX; i++) {
+		struct hpb_serial *c = devm_kzalloc(d->dev, sizeof(*c), GFP_KERNEL);
+
+		if (!c)
+			return -ENOMEM;
+		c->number = i;
+		c->base = hpb->chan_reg + HPB_DMAE_CHAN(i);
+		c->hpb = hpb;
+		c->chan.device = d;
+		dma_cookie_init(&c->chan);
+		tasklet_setup(&c->tasklet, serial_callback);
+		list_add_tail(&c->chan.device_node, &d->channels);
+		ret = devm_request_irq(d->dev, hpb->serial_irq, serial_irq,
+				       IRQF_SHARED, "hpb-hscif", c);
+		if (ret)
+			return ret;
+	}
+	return dma_async_device_register(d);
+}
+
 static int hpb_dmae_probe(struct platform_device *pdev)
 {
 	const struct hpb_dmae_of_data *of_data;
@@ -709,9 +1025,15 @@ static int hpb_dmae_probe(struct platform_device *pdev)
 	if (ret < 0)
 		goto err_channels;
 
-	ret = of_dma_controller_register(pdev->dev.of_node,
-					 of_dma_xlate_by_chan_id, dma_dev);
+	ret = hpb_serial_register(pdev, hpbdev);
+	if (ret) {
+		dma_async_device_unregister(dma_dev);
+		goto err_channels;
+	}
+	ret = of_dma_controller_register(pdev->dev.of_node, hpb_xlate, hpbdev);
 	if (ret < 0) {
+		if (hpbdev->serial_irq >= 0)
+			dma_async_device_unregister(&hpbdev->serial);
 		dma_async_device_unregister(dma_dev);
 		goto err_channels;
 	}
@@ -736,6 +1058,8 @@ static void hpb_dmae_remove(struct platform_device *pdev)
 	int i;
 
 	of_dma_controller_free(pdev->dev.of_node);
+	if (hpbdev->serial_irq >= 0)
+		dma_async_device_unregister(&hpbdev->serial);
 	dma_async_device_unregister(&hpbdev->shdma_dev.dma_dev);
 	pm_runtime_disable(&pdev->dev);
 	shdma_for_each_chan(schan, &hpbdev->shdma_dev, i)

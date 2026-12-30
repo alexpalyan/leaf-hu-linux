@@ -1,16 +1,23 @@
 --- a/drivers/net/can/Kconfig
 +++ b/drivers/net/can/Kconfig
-@@ -69 +69,7 @@
+@@ -69 +69,13 @@
 +config CAN_QY8
 +	bool "Clarion QY8 mailbox CAN"
 +	depends on ARCH_R8A7778 && CAN_DEV=y
 +	help
 +	  Use normal mailboxes on the Clarion QY8 CAN controller.
 +
++config CAN_QY8_SCPU
++	bool "Clarion QY8 sub-CPU CAN"
++	depends on CAN_QY8 && RCAR_HPB_DMAE=y
++	help
++	  Use HSCIF0 and HPB DMA for the vehicle CAN bridge.
++
  config CAN_CALC_BITTIMING
 --- a/drivers/net/can/Makefile
 +++ b/drivers/net/can/Makefile
-@@ -6,2 +6,3 @@
+@@ -6,2 +6,4 @@
 +obj-$(CONFIG_CAN_QY8)		+= qy8_can.o
++obj-$(CONFIG_CAN_QY8_SCPU)	+= qy8_scpu.o
  obj-$(CONFIG_CAN_VCAN)		+= vcan.o
  obj-$(CONFIG_CAN_VXCAN)		+= vxcan.o

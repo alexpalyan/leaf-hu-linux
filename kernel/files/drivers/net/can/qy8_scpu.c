@@ -1,0 +1,646 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Clarion QY8 sub-CPU CAN bridge over HSCIF0. */
+#include <linux/bitmap.h>
+#include <linux/can/dev.h>
+#include <linux/completion.h>
+#include <linux/dmaengine.h>
+#include <linux/dma-mapping.h>
+#include <linux/iopoll.h>
+#include <linux/kfifo.h>
+#include <linux/kthread.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+
+#define PLANE_SIZE	128
+#define RING_SIZE	(2 * PLANE_SIZE)
+#define BODY_MAX	160
+#define WIRE_MAX	(2 * BODY_MAX + 5)
+#define DLE		0x10
+#define STX		0x02
+#define ETX		0x03
+#define ACK		0x06
+#define NAK		0x15
+#define HELLO		0x23
+#define VERSION_MSG	0x24
+#define NOTICE		0x41
+#define CAN_SEND	0x51
+#define CAN_STATUS	0x64
+#define CAN_RECEIVE	0x65
+#define RESPONSE_MS	500
+
+static ushort rx_ids[60] = {
+	0x002, 0x180, 0x1f9, 0x260, 0x280, 0x284, 0x285, 0x286,
+	0x2de, 0x354, 0x355, 0x421, 0x481, 0x50a, 0x50d, 0x510,
+	0x54a, 0x54b, 0x551, 0x57a, 0x580, 0x5a9, 0x5b0, 0x5b3,
+	0x5bc, 0x5c2, 0x5c5, 0x5e3, 0x5ea, 0x5ed, 0x5f1, 0x5f9,
+	0x60d, 0x625,
+};
+static unsigned int nr_ids = 34;
+module_param_array(rx_ids, ushort, &nr_ids, 0444);
+MODULE_PARM_DESC(rx_ids, "Sub-CPU standard CAN receive IDs");
+
+/* Last stock registration per ID. Most use an all-ones eight-byte mask. */
+struct notice {
+	u16 id;
+	u8 tag;
+	u8 monitor;
+	u8 option;
+	u8 tail[2];
+	bool zero_mask;
+};
+
+static const struct notice notices[] = {
+	{ 0x260, '3', '1', 0, { 5, 3 } },
+	{ 0x280, '0', '1' },
+	{ 0x286, '0', '1' },
+	{ 0x355, '0', '1' },
+	{ 0x481, '1', '1' },
+	{ 0x50a, '1', '1' },
+	{ 0x50d, '3', '1', 0, { 2, 15 } },
+	{ 0x510, '0', '1' },
+	{ 0x54a, '0', '1' },
+	{ 0x54b, '0', '1' },
+	{ 0x57a, '0', '1' },
+	{ 0x5a9, '0', '1' },
+	{ 0x5b3, '1', '1' },
+	{ 0x5bc, '2', '1' },
+	{ 0x5c2, '0', '1', .zero_mask = true },
+	{ 0x5c5, '2', '1', 1, { 2, 0x96 } },
+	{ 0x5e3, '0', '1' },
+	{ 0x5ea, '2', '1', 5, .zero_mask = true },
+	{ 0x5ed, '0', '1', .zero_mask = true },
+	{ 0x5f1, '0', '1', .zero_mask = true },
+	{ 0x5f9, '0', '1' },
+	{ 0x625, '1', '1' },
+	{ 0x72e, '0', '0', .zero_mask = true },
+	{ 0x747, '0', '0' },
+};
+
+struct scpu {
+	struct can_priv can;
+	struct net_device *dev;
+	void __iomem *regs;
+	struct dma_chan *rx, *tx;
+	dma_addr_t rx_dma, tx_dma;
+	u8 *ring, *wire;
+	dma_cookie_t cookie;
+	unsigned int cursor;
+	DECLARE_KFIFO(fifo, u8, 2048);
+	struct completion sent;
+	wait_queue_head_t wait;
+	struct task_struct *thread;
+	struct can_frame pending;
+	DECLARE_BITMAP(registered, CAN_SFF_MASK + 1);
+	bool queued;
+	bool stopping;
+	enum { IDLE, ESCAPE, BODY, QUOTED, CHECKSUM } state;
+	u8 body[BODY_MAX];
+	unsigned int len;
+	u8 bcc;
+	bool oversized;
+	u64 status_count;
+};
+
+static void rx_ready(void *arg)
+{
+	struct scpu *p = arg;
+	struct dma_tx_state state;
+	unsigned int end;
+
+	if (dmaengine_tx_status(p->rx, p->cookie, &state) != DMA_IN_PROGRESS ||
+	    state.residue > RING_SIZE)
+		return;
+
+	/* A full plane and the next idle event may share one IRQ. */
+	end = (RING_SIZE - state.residue) % RING_SIZE;
+	dma_rmb();
+	while (p->cursor != end) {
+		if (!kfifo_put(&p->fifo, p->ring[p->cursor]))
+			p->dev->stats.rx_over_errors++;
+		p->cursor = (p->cursor + 1) % RING_SIZE;
+	}
+	wake_up(&p->wait);
+}
+
+static void tx_done(void *arg)
+{
+	complete(arg);
+}
+
+/* One protocol owner serializes application frames and transport ACKs. */
+static int send_wire(struct scpu *p, unsigned int len)
+{
+	struct dma_async_tx_descriptor *desc;
+	dma_cookie_t cookie;
+
+	reinit_completion(&p->sent);
+	desc = dmaengine_prep_slave_single(p->tx, p->tx_dma, len, DMA_MEM_TO_DEV,
+					   DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
+	if (!desc)
+		return -EIO;
+	desc->callback = tx_done;
+	desc->callback_param = &p->sent;
+	cookie = dmaengine_submit(desc);
+	if (dma_submit_error(cookie))
+		return cookie;
+	dma_async_issue_pending(p->tx);
+	if (!wait_for_completion_timeout(&p->sent, msecs_to_jiffies(100))) {
+		dmaengine_terminate_sync(p->tx);
+		return -ETIMEDOUT;
+	}
+	return 0;
+}
+
+static int send_body(struct scpu *p, const u8 *body, unsigned int len)
+{
+	u8 *out = p->wire;
+	u8 bcc = DLE ^ ETX;
+	unsigned int i;
+
+	if (len > BODY_MAX)
+		return -EMSGSIZE;
+	*out++ = DLE;
+	*out++ = STX;
+	for (i = 0; i < len; i++) {
+		*out++ = body[i];
+		if (body[i] == DLE)
+			*out++ = DLE;
+		else
+			bcc ^= body[i];
+	}
+	*out++ = DLE;
+	*out++ = ETX;
+	*out++ = bcc;
+	return send_wire(p, out - p->wire);
+}
+
+static void receive_can(struct scpu *p)
+{
+	struct net_device *dev = p->dev;
+	const u8 *b = p->body;
+	struct can_frame *cf;
+	struct sk_buff *skb;
+	u16 id;
+
+	if (p->len < 5 || b[3] != 1 || b[4] > CAN_MAX_DLEN ||
+	    p->len != 5 + b[4] || b[1] > 7) {
+		dev->stats.rx_length_errors++;
+		return;
+	}
+	id = b[1] << 8 | b[2];
+	if (!test_bit(id, p->registered))
+		return;
+	skb = alloc_can_skb(dev, &cf);
+	if (!skb) {
+		dev->stats.rx_dropped++;
+		return;
+	}
+	cf->can_id = id;
+	cf->len = b[4];
+	memcpy(cf->data, b + 5, cf->len);
+	dev->stats.rx_packets++;
+	dev->stats.rx_bytes += cf->len;
+	netif_rx(skb);
+}
+
+/* Return a message code, transport control byte, zero or a link error. */
+static int consume(struct scpu *p, u8 byte)
+{
+	bool good;
+	int ret;
+
+	switch (p->state) {
+	case IDLE:
+		if (byte == DLE)
+			p->state = ESCAPE;
+		return 0;
+	case ESCAPE:
+		if (byte == STX) {
+			p->len = 0;
+			p->oversized = false;
+			p->bcc = 0;
+			p->state = BODY;
+			return 0;
+		}
+		if (byte != DLE)
+			p->state = IDLE;
+		return (byte == ACK || byte == NAK) ? byte : 0;
+	case BODY:
+		p->bcc ^= byte;
+		if (byte == DLE) {
+			p->state = QUOTED;
+			return 0;
+		}
+		break;
+	case QUOTED:
+		p->bcc ^= byte;
+		if (byte == ETX) {
+			p->state = CHECKSUM;
+			return 0;
+		}
+		if (byte != DLE) {
+			p->state = byte == STX ? BODY : IDLE;
+			p->len = 0;
+			p->oversized = false;
+			p->bcc = 0;
+			p->dev->stats.rx_frame_errors++;
+			return 0;
+		}
+		p->state = BODY;
+		break;
+	case CHECKSUM:
+		p->state = IDLE;
+		good = byte == p->bcc && p->len && !p->oversized;
+		p->wire[0] = DLE;
+		p->wire[1] = good ? ACK : NAK;
+		ret = send_wire(p, 2);
+		if (ret)
+			return ret;
+		if (!good) {
+			if (p->oversized)
+				p->dev->stats.rx_length_errors++;
+			else
+				p->dev->stats.rx_crc_errors++;
+			return 0;
+		}
+		if (p->body[0] == CAN_RECEIVE)
+			receive_can(p);
+		else if (p->body[0] == CAN_STATUS)
+			p->status_count++;
+		return p->body[0];
+	}
+
+	if (p->len == BODY_MAX) {
+		/* Drain through BCC before replying, even for oversized input. */
+		p->oversized = true;
+	} else {
+		p->body[p->len++] = byte;
+	}
+	return 0;
+}
+
+static bool matches(struct scpu *p, const u8 *req)
+{
+	u8 *b = p->body;
+
+	switch (req[0]) {
+	case HELLO:
+		return b[0] == VERSION_MSG && p->len > 1;
+	case NOTICE:
+		return p->len == 8 && b[0] == NOTICE && !memcmp(b + 1, req + 1, 4) &&
+		       !b[5] && !memcmp(b + 6, req + 5, 2);
+	case CAN_SEND:
+		return p->len == 3 && !memcmp(b, req, 3);
+	default:
+		return false;
+	}
+}
+
+/* Process incoming traffic even while a request is awaiting its reply. */
+static int request(struct scpu *p, const u8 *req, size_t len, bool need_reply)
+{
+	unsigned long deadline;
+	bool acked = false, replied = !need_reply;
+	u8 byte;
+	int ret;
+
+	ret = send_body(p, req, len);
+	if (ret)
+		return ret;
+
+	deadline = jiffies + msecs_to_jiffies(RESPONSE_MS);
+	while (!acked || !replied) {
+		long remaining = deadline - jiffies;
+
+		if (READ_ONCE(p->stopping))
+			return -ESHUTDOWN;
+		if (remaining <= 0)
+			return -ETIMEDOUT;
+		if (!kfifo_get(&p->fifo, &byte)) {
+			wait_event_timeout(p->wait, !kfifo_is_empty(&p->fifo) ||
+					   READ_ONCE(p->stopping), remaining);
+			continue;
+		}
+		ret = consume(p, byte);
+		if (ret < 0)
+			return ret;
+		if (ret == NAK)
+			return -EBADMSG;
+		if (ret == ACK)
+			acked = true;
+		else if (ret && matches(p, req))
+			replied = true;
+	}
+	return 0;
+}
+
+static int register_id(struct scpu *p, u16 id)
+{
+	/* Inferred for IDs absent from the observed startup. */
+	struct notice fallback = { id, '0', '1' };
+	const struct notice *n = &fallback;
+	u8 body[17] = { NOTICE };
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(notices); i++)
+		if (notices[i].id == id) {
+			n = &notices[i];
+			break;
+		}
+	body[1] = n->tag;
+	body[2] = n->monitor;
+	body[4] = n->option;
+	body[5] = id >> 8;
+	body[6] = id;
+	if (!n->zero_mask)
+		memset(body + 7, 0xff, 8);
+	memcpy(body + 15, n->tail, 2);
+	return request(p, body, sizeof(body), true);
+}
+
+static int handshake(struct scpu *p)
+{
+	const u8 hello[] = { HELLO };
+	const u8 ready[] = { 0x25 };
+	const u8 monitor[] = { 0x61, 3 };
+	int i, ret;
+
+	ret = request(p, hello, sizeof(hello), true);
+	if (ret)
+		return ret;
+	ret = request(p, ready, sizeof(ready), false);
+	if (ret)
+		return ret;
+	ret = request(p, monitor, sizeof(monitor), false);
+	if (ret)
+		return ret;
+	for (i = 0; i < nr_ids; i++) {
+		ret = register_id(p, rx_ids[i]);
+		if (ret) {
+			netdev_err(p->dev, "registration %03x failed: %d\n", rx_ids[i], ret);
+			return ret;
+		}
+	}
+	return 0;
+}
+
+static int protocol_thread(void *data)
+{
+	struct scpu *p = data;
+	struct net_device *dev = p->dev;
+	u8 byte;
+	int ret = 0;
+
+	while (!kthread_should_stop()) {
+		if (smp_load_acquire(&p->queued)) {
+			struct can_frame *cf = &p->pending;
+			unsigned int len;
+			u8 msg[13] = { CAN_SEND, '0', 0, cf->can_id >> 8, cf->can_id };
+
+			memcpy(msg + 5, cf->data, cf->len);
+			ret = request(p, msg, 5 + cf->len, true);
+			smp_store_release(&p->queued, false);
+			if (ret) {
+				can_free_echo_skb(dev, 0, NULL);
+				dev->stats.tx_errors++;
+				break;
+			}
+			len = can_get_echo_skb(dev, 0, NULL);
+			dev->stats.tx_bytes += len;
+			dev->stats.tx_packets++;
+			netif_wake_queue(dev);
+		} else if (kfifo_get(&p->fifo, &byte)) {
+			ret = consume(p, byte);
+			if (ret < 0)
+				break;
+		} else {
+			wait_event(p->wait, kthread_should_stop() ||
+				   READ_ONCE(p->queued) || !kfifo_is_empty(&p->fifo));
+		}
+	}
+	/* A late 51 reply is indistinguishable from the next TX reply. */
+	if (ret < 0 && !READ_ONCE(p->stopping)) {
+		netif_carrier_off(dev);
+		netif_tx_disable(dev);
+		p->can.state = CAN_STATE_STOPPED;
+		netdev_err(dev, "link failed (%d), cycle interface to reconnect\n", ret);
+		wait_event(p->wait, kthread_should_stop());
+	}
+	return 0;
+}
+
+static void stop_link(struct scpu *p)
+{
+	writew(0, p->regs + 0x08);
+	dmaengine_terminate_sync(p->rx);
+	dmaengine_terminate_sync(p->tx);
+}
+
+static int scpu_open(struct net_device *dev)
+{
+	struct scpu *p = netdev_priv(dev);
+	struct dma_async_tx_descriptor *desc;
+	void __iomem *base = p->regs;
+	u16 status;
+	int ret;
+
+	kfifo_reset(&p->fifo);
+	p->state = IDLE;
+	p->cursor = 0;
+	p->queued = false;
+	WRITE_ONCE(p->stopping, false);
+	readw(base + 0x20);
+	ret = readw_poll_timeout(base + 0x10, status, status & BIT(6), 10, 100000);
+	if (ret)
+		return ret;
+	/* Stock HSCIF0 sequence. The divider's input clock is unknown. */
+	writew(0, base + 0x08);
+	writew(6, base + 0x18);
+	readw(base + 0x10);
+	writew(0, base + 0x10);
+	readw(base + 0x24);
+	writew(0, base + 0x24);
+	writew(0x800f, base + 0x40);
+	writew(0, base + 0x34);
+	writew(0x30, base + 0x30);
+	writew(0x64, base + 0x50);
+	writew(0x40, base + 0x54);
+	writew(0, base + 0x58);
+	writew(0x2e, base + 0x08);
+	writew(0x3e, base + 0x08);
+
+	desc = dmaengine_prep_dma_cyclic(p->rx, p->rx_dma, RING_SIZE, PLANE_SIZE,
+					 DMA_DEV_TO_MEM, DMA_CTRL_ACK | DMA_PREP_INTERRUPT);
+	if (!desc) {
+		ret = -EIO;
+		goto fail;
+	}
+	desc->callback = rx_ready;
+	desc->callback_param = p;
+	p->cookie = dmaengine_submit(desc);
+	ret = dma_submit_error(p->cookie);
+	if (ret)
+		goto fail;
+	dma_async_issue_pending(p->rx);
+	ret = handshake(p);
+	if (ret)
+		goto fail;
+
+	p->thread = kthread_create(protocol_thread, p, "qy8-scpu");
+	if (IS_ERR(p->thread)) {
+		ret = PTR_ERR(p->thread);
+		goto fail;
+	}
+	/* The sub-CPU manages CAN timing, so there is no local bitrate
+	 * for open_candev() to validate.
+	 */
+	p->can.state = CAN_STATE_ERROR_ACTIVE;
+	netif_carrier_on(dev);
+	netif_start_queue(dev);
+	wake_up_process(p->thread);
+	return 0;
+fail:
+	stop_link(p);
+	netdev_err(dev, "sub-CPU startup failed: %d\n", ret);
+	return ret;
+}
+
+static int scpu_stop(struct net_device *dev)
+{
+	struct scpu *p = netdev_priv(dev);
+
+	WRITE_ONCE(p->stopping, true);
+	kthread_stop(p->thread);
+	netif_tx_disable(dev);
+	stop_link(p);
+	netif_carrier_off(dev);
+	p->can.state = CAN_STATE_STOPPED;
+	close_candev(dev);
+	return 0;
+}
+
+static netdev_tx_t scpu_xmit(struct sk_buff *skb, struct net_device *dev)
+{
+	struct scpu *p = netdev_priv(dev);
+	struct can_frame *cf = (struct can_frame *)skb->data;
+
+	if (can_dev_dropped_skb(dev, skb))
+		return NETDEV_TX_OK;
+	if (cf->can_id & ~CAN_SFF_MASK) {
+		dev->stats.tx_dropped++;
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+	netif_stop_queue(dev);
+	p->pending = *cf;
+	if (can_put_echo_skb(skb, dev, 0, 0)) {
+		netif_wake_queue(dev);
+		return NETDEV_TX_OK;
+	}
+	smp_store_release(&p->queued, true);
+	wake_up(&p->wait);
+	return NETDEV_TX_OK;
+}
+
+static const struct net_device_ops scpu_ops = {
+	.ndo_open = scpu_open,
+	.ndo_stop = scpu_stop,
+	.ndo_start_xmit = scpu_xmit,
+};
+
+static void release_dma(void *data)
+{
+	dma_release_channel(data);
+}
+
+static int scpu_probe(struct platform_device *pdev)
+{
+	struct device *parent = &pdev->dev;
+	struct net_device *dev;
+	struct scpu *p;
+	int i, ret;
+
+	dev = alloc_candev(sizeof(*p), 1);
+	if (!dev)
+		return -ENOMEM;
+	SET_NETDEV_DEV(dev, parent);
+	p = netdev_priv(dev);
+	p->dev = dev;
+	for (i = 0; i < nr_ids; i++) {
+		if (rx_ids[i] > CAN_SFF_MASK || test_and_set_bit(rx_ids[i], p->registered)) {
+			ret = -EINVAL;
+			goto fail;
+		}
+	}
+	init_completion(&p->sent);
+	init_waitqueue_head(&p->wait);
+	INIT_KFIFO(p->fifo);
+	p->regs = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(p->regs)) {
+		ret = PTR_ERR(p->regs);
+		goto fail;
+	}
+	p->rx = dma_request_chan(parent, "rx");
+	if (IS_ERR(p->rx)) {
+		ret = PTR_ERR(p->rx);
+		goto fail;
+	}
+	ret = devm_add_action_or_reset(parent, release_dma, p->rx);
+	if (ret)
+		goto fail;
+	p->tx = dma_request_chan(parent, "tx");
+	if (IS_ERR(p->tx)) {
+		ret = PTR_ERR(p->tx);
+		goto fail;
+	}
+	ret = devm_add_action_or_reset(parent, release_dma, p->tx);
+	if (ret)
+		goto fail;
+	ret = dma_set_mask_and_coherent(parent, DMA_BIT_MASK(32));
+	if (ret)
+		goto fail;
+	p->ring = dmam_alloc_coherent(parent, RING_SIZE, &p->rx_dma, GFP_KERNEL);
+	p->wire = dmam_alloc_coherent(parent, WIRE_MAX, &p->tx_dma, GFP_KERNEL);
+	if (!p->ring || !p->wire) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	strscpy(dev->name, "can1", IFNAMSIZ);
+	dev->netdev_ops = &scpu_ops;
+	dev->flags |= IFF_ECHO;
+	platform_set_drvdata(pdev, dev);
+	ret = register_candev(dev);
+	if (!ret)
+		return 0;
+fail:
+	free_candev(dev);
+	return dev_err_probe(parent, ret, "cannot initialize sub-CPU CAN\n");
+}
+
+static void scpu_remove(struct platform_device *pdev)
+{
+	struct net_device *dev = platform_get_drvdata(pdev);
+
+	unregister_candev(dev);
+	free_candev(dev);
+}
+
+static const struct of_device_id scpu_match[] = {
+	{ .compatible = "clarion,qy8-scpu-can" },
+	{}
+};
+MODULE_DEVICE_TABLE(of, scpu_match);
+
+static struct platform_driver scpu_driver = {
+	.probe = scpu_probe,
+	.remove_new = scpu_remove,
+	.driver = {
+		.name = "qy8-scpu-can",
+		.of_match_table = scpu_match,
+	},
+};
+module_platform_driver(scpu_driver);
+
+MODULE_DESCRIPTION("Clarion QY8 sub-CPU SocketCAN bridge");
+MODULE_LICENSE("GPL");

@@ -152,6 +152,37 @@ argument `qy8_can.rx_ids=0x683,0x747` (up to 32 IDs). TX uses mailbox 63
 with one outstanding frame. The interface is active and may acknowledge
 traffic. There is no listen-only or accept-all mode.
 
+#### Vehicle CAN through the sub-CPU
+
+On QY8, HSCIF0 and HPB DMA channels 16/17 carry the vehicle link. The
+sub-CPU owns the bus timing. Bring up the bridge on an authorized bench:
+
+```sh
+/mnt/hulinux/bin/ip link set can1 up
+/mnt/hulinux/bin/ip -details -statistics link show can1
+candump can1
+# In another shell on the emulator with car=on:
+cansend can1 123#100203
+/mnt/hulinux/bin/ip link set can1 down
+```
+
+The default Vehicle.exe receive list (hex) is:
+
+```text
+002 180 1F9 260 280 284 285 286 2DE 354 355 421
+481 50A 50D 510 54A 54B 551 57A 580 5A9 5B0 5B3
+5BC 5C2 5C5 5E3 5EA 5ED 5F1 5F9 60D 625
+```
+
+Override it with `qy8_scpu.rx_ids=0x50a,0x5f9` on the kernel command line.
+The parameter accepts up to 60 distinct standard IDs. Actual sub-CPU capacity
+is unknown. IDs missing from the stock trace use the common registration
+template. Only single-record Classical CAN data frames are supported.
+One transmission waits for a matching sub-CPU reply before local echo.
+The reply acknowledges the request at the protocol layer. Bus delivery
+remains unconfirmed. A timeout stops the link to avoid duplicate transmission.
+Bring the interface down and up to reconnect.
+
 ### QY7 shell console
 
 The QY7 shell uses SCIF6 exclusively for stdin, stdout, and stderr through

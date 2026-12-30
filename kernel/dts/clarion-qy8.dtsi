@@ -100,6 +100,13 @@
 			clocks = <&p_clk>;
 		};
 
+		can@ffe48000 {
+			compatible = "clarion,qy8-scpu-can";
+			reg = <0xffe48000 0x60>;
+			dmas = <&hpb_dmac 16>, <&hpb_dmac 17>;
+			dma-names = "rx", "tx";
+		};
+
 		tmu0: timer@ffd80000 {
 			compatible = "renesas,tmu-r8a7778", "renesas,tmu";
 			reg = <0xffd80000 0x30>;
@@ -131,8 +138,8 @@
 			      <0xffc00400 0x4>;
 			reg-names = "channels", "common", "async-reset", "async-mode";
 			interrupt-parent = <&gic>;
-			interrupts = <0 94 4>;
-			interrupt-names = "channel21";
+			interrupts = <0 94 4>, <0 93 4>;
+			interrupt-names = "channel21", "channel16-17";
 			#dma-cells = <1>;
 			dma-controller;
 			status = "okay";
