@@ -1,0 +1,126 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+
+usage() {
+    echo "Usage: tcutp [can0|can1|both]" >&2
+    exit 2
+}
+[ "$#" -le 1 ] || usage
+[ "$#" -gt 0 ] || set -- both
+case "$1" in
+    can0|can1) links=$1 ;;
+    both) links="can0 can1" ;;
+    *) usage ;;
+esac
+
+bin=/mnt/hulinux/bin
+logs=/mnt/hulinux/logs
+mkdir -p "$logs"
+n=1
+while :; do
+    log=$(printf '%s/tcutp-%04d.log' "$logs" "$n")
+    [ -e "$log" ] || break
+    n=$((n + 1))
+done
+(set -C; : > "$log")
+echo "Log: $log"
+
+dump=
+restore=
+stop_dump() {
+    if [ -n "$dump" ]; then
+        kill "$dump" 2>/dev/null || :
+        pid=$dump
+        dump=
+        wait "$pid"
+    fi
+}
+cleanup() {
+    rc=$?
+    trap - 0
+    trap '' INT TERM HUP
+    stop_dump || rc=1
+    if [ -n "$restore" ]; then
+        "$bin/ip" link set "$dev" "$restore" || rc=1
+    fi
+    sync || rc=1
+    exit "$rc"
+}
+trap cleanup 0
+trap 'exit 130' INT TERM HUP
+
+report() {
+    echo "$1"
+    echo "$1" >> "$log"
+}
+
+for dev in $links; do
+    case "$dev" in
+        can0) driver=qy8_can; limit=32 ;;
+        can1) driver=qy8_scpu; limit=60 ;;
+    esac
+    report "$(date -u '+%Y-%m-%d %H:%M:%S UTC') $dev"
+    param=/sys/module/$driver/parameters/rx_ids
+    ids=$(cat "$param")
+    # Sysfs reads back decimal IDs. 0x783 is 1923.
+    case ",$ids," in
+        *,1923,*) ;;
+        *)
+            count=$(awk -F, '{print NF}' "$param")
+            if [ "$count" -ge "$limit" ]; then
+                report "$dev: RX list full, request skipped"
+                continue
+            fi
+            printf '%s,1923\n' "$ids" > "$param"
+            applied=$(cat "$param")
+            if [ "$applied" != "$ids,1923" ]; then
+                report "$dev: RX filter update failed, request skipped"
+                exit 1
+            fi
+            ;;
+    esac
+
+    # Even an existing ID can be pending until the next open.
+    flags=$(cat "/sys/class/net/$dev/flags")
+    if [ $((flags & 1)) -ne 0 ]; then
+        restore=up
+        "$bin/ip" link set "$dev" down
+    else
+        restore=down
+    fi
+    "$bin/ip" link set "$dev" up
+    "$bin/candump" -L "$dev,783:7FF" >> "$log" &
+    dump=$!
+    sleep 1
+    if ! kill -0 "$dump" 2>/dev/null; then
+        report "$dev: capture failed, request skipped"
+        exit 1
+    fi
+    # Ignore matching traffic seen while the capture socket was starting.
+    before=$(wc -l < "$log")
+    report "$dev TX 746#023E01FFFFFFFFFF"
+    "$bin/cansend" "$dev" 746#023E01FFFFFFFFFF
+    sleep 1
+    stop_dump
+    "$bin/ip" link set "$dev" "$restore"
+    restore=
+
+    awk -v dev="$dev" -v before="$before" '
+        NR > before && $2 == dev && $3 ~ /^783#/ { print }
+    ' "$log"
+    result=$(awk -v dev="$dev" -v before="$before" '
+        NR > before && $2 == dev && $3 ~ /^783#/ {
+            data = toupper($3)
+            if (data ~ /^783#027E01/) positive = 1
+            if (data ~ /^783#037F3E[0-9A-F][0-9A-F]/) negative = 1
+        }
+        END {
+            if (positive) print dev ": response received (positive)"
+            if (negative) print dev ": response received (negative)"
+            if (!positive && !negative) print dev ": no TesterPresent response"
+        }
+    ' "$log")
+    report "$result"
+    sync
+done

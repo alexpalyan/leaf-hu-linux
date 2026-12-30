@@ -1,0 +1,83 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+
+usage() {
+    echo "Usage: canlisten [positive seconds]" >&2
+    exit 2
+}
+case $# in
+    0) seconds=60 ;;
+    1) seconds=$1 ;;
+    *) usage ;;
+esac
+case "$seconds" in
+    ''|*[!0-9]*) usage ;;
+esac
+[ "$seconds" -gt 0 ] || usage
+
+bin=/mnt/hulinux/bin
+logs=/mnt/hulinux/logs
+mkdir -p "$logs"
+n=1
+while :; do
+    log=$(printf '%s/canlisten-%04d.log' "$logs" "$n")
+    [ -e "$log" ] || break
+    n=$((n + 1))
+done
+(set -C; : > "$log")
+echo "Log: $log"
+
+raised=
+dump=
+timer=
+finish() {
+    rc=$?
+    trap - 0
+    trap '' INT TERM HUP
+    if [ -n "$timer" ]; then
+        kill "$timer" 2>/dev/null || :
+        wait "$timer" 2>/dev/null || :
+    fi
+    if [ -n "$dump" ]; then
+        kill "$dump" 2>/dev/null || :
+        wait "$dump" || rc=1
+    fi
+    for dev in $raised; do
+        "$bin/ip" link set "$dev" down || rc=1
+    done
+    date -u '+# Finished %Y-%m-%d %H:%M:%S UTC' >> "$log" || rc=1
+    sync || rc=1
+    echo "Interface ID frames"
+    awk '
+        $2 ~ /^can[01]$/ && $3 ~ /^[0-9A-Fa-f]+#/ {
+            split($3, frame, "#")
+            count[$2 " " frame[1]]++
+        }
+        END { for (key in count) print key, count[key] }
+    ' "$log" | sort
+    exit "$rc"
+}
+trap finish 0
+trap 'exit 0' INT
+trap 'exit 1' TERM HUP
+
+for dev in can0 can1; do
+    flags=$(cat "/sys/class/net/$dev/flags")
+    if [ $((flags & 1)) -eq 0 ]; then
+        raised="$dev $raised"
+        "$bin/ip" link set "$dev" up
+    fi
+done
+
+date -u '+# Started %Y-%m-%d %H:%M:%S UTC' >> "$log"
+"$bin/candump" -L can0 can1 >> "$log" &
+dump=$!
+sleep "$seconds" &
+timer=$!
+wait "$timer"
+timer=
+if ! kill -0 "$dump" 2>/dev/null; then
+    echo "candump stopped early" >&2
+    exit 1
+fi

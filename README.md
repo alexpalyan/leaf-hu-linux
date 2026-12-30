@@ -183,6 +183,33 @@ The reply acknowledges the request at the protocol layer. Bus delivery
 remains unconfirmed. A timeout stops the link to avoid duplicate transmission.
 Bring the interface down and up to reconnect.
 
+#### Manual CAN checks
+
+With HULINUX mounted, run these commands from the QY8 shell:
+
+```sh
+sh /mnt/hulinux/bin/canlisten       # 60 seconds, or Ctrl-C
+sh /mnt/hulinux/bin/canlisten 20    # custom duration in seconds
+sh /mnt/hulinux/bin/tcutp can0      # can0, can1, or both (default)
+```
+
+`canlisten` records timestamped frames on both links with the configured
+filters and prints counts by interface and ID. It sends no application
+frames. The active controller can acknowledge traffic, and opening can1
+registers IDs with the sub-CPU. Both commands restore the initial up/down
+state and sync numbered logs under `/mnt/hulinux/logs/`, starting at
+`canlisten-0001.log` and `tcutp-0001.log`.
+
+Write distinct standard IDs to `/sys/module/qy8_can/parameters/rx_ids`
+(up to 32) or `/sys/module/qy8_scpu/parameters/rx_ids` (up to 60).
+Each write replaces the list. Changes apply on the next interface open.
+
+`tcutp` adds `0x783` to each selected list until replaced or rebooted and
+cycles selected links that are already up. It skips a full list missing
+that ID. It sends one `746#023E01FFFFFFFFFF` per link in sequence and logs
+one second of replies. Look for `027E01` (positive) or `037F3E` plus the
+reason byte (negative). The TCU route is unknown. Repeat only manually.
+
 ### QY7 shell console
 
 The QY7 shell uses SCIF6 exclusively for stdin, stdout, and stderr through

@@ -10,6 +10,8 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 
+#include "qy8_rx_ids.h"
+
 #define MB(i)		((i) * 16)
 #define DLC		4
 #define DATA		6
@@ -37,13 +39,22 @@
 #define TX_IRQ		BIT(0)
 #define RX_IRQ		BIT(1)
 
-static unsigned int rx_ids[32] = { 0x683, 0x6a8, 0x6ac, 0x747, 0x6d1 };
+static ushort rx_ids[32] = { 0x683, 0x6a8, 0x6ac, 0x747, 0x6d1 };
 static unsigned int nr_ids = 5;
-module_param_array(rx_ids, uint, &nr_ids, 0444);
+static struct kparam_array rx_param = {
+	.max = ARRAY_SIZE(rx_ids),
+	.num = &nr_ids,
+	.ops = &param_ops_ushort,
+	.elemsize = sizeof(rx_ids[0]),
+	.elem = rx_ids,
+};
+module_param_cb(rx_ids, &qy8_rx_ops, &rx_param, 0644);
 MODULE_PARM_DESC(rx_ids, "Exact standard CAN IDs for receive mailboxes 0-31");
 
 struct qy8_can {
 	struct can_priv can;
+	u16 ids[ARRAY_SIZE(rx_ids)];
+	unsigned int count;
 	void __iomem *base;
 	u32 bitrate;
 	spinlock_t lock; /* Serializes the TX request and completion. */
@@ -131,9 +142,9 @@ static int qy8_start(struct net_device *dev)
 	if (err)
 		return err;
 
-	for (i = 0; i < nr_ids; i++) {
+	for (i = 0; i < priv->count; i++) {
 		writeb(readb(base + IER) | RX_IRQ, base + IER);
-		writew(rx_ids[i] << 2, base + MB(i));
+		writew(priv->ids[i] << 2, base + MB(i));
 		writew(0, base + MB(i) + 2);
 		writew(8, base + MB(i) + DLC);
 		writeb(RECREQ, base + MCTL(i));
@@ -241,7 +252,7 @@ static irqreturn_t qy8_irq(int irq, void *data)
 	spin_unlock(&priv->lock);
 
 	if (isr & RX_IRQ) {
-		for (i = 0; i < nr_ids; i++)
+		for (i = 0; i < priv->count; i++)
 			qy8_receive(dev, i, status[i]);
 	}
 
@@ -298,6 +309,7 @@ static int qy8_open(struct net_device *dev)
 	struct qy8_can *priv = netdev_priv(dev);
 	int err;
 
+	priv->count = qy8_snapshot_ids(&rx_param, priv->ids);
 	err = open_candev(dev);
 	if (err)
 		return err;
@@ -349,11 +361,7 @@ static int qy8_probe(struct platform_device *pdev)
 	struct net_device *dev;
 	struct qy8_can *priv;
 	struct clk *clk;
-	int i, err;
-
-	for (i = 0; i < nr_ids; i++)
-		if (rx_ids[i] > CAN_SFF_MASK)
-			return -EINVAL;
+	int err;
 
 	clk = devm_clk_get_enabled(parent, NULL);
 	if (IS_ERR(clk))

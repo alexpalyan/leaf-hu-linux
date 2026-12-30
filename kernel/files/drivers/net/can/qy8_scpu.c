@@ -12,6 +12,8 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 
+#include "qy8_rx_ids.h"
+
 #define PLANE_SIZE	128
 #define RING_SIZE	(2 * PLANE_SIZE)
 #define BODY_MAX	160
@@ -37,7 +39,14 @@ static ushort rx_ids[60] = {
 	0x60d, 0x625,
 };
 static unsigned int nr_ids = 34;
-module_param_array(rx_ids, ushort, &nr_ids, 0444);
+static struct kparam_array rx_param = {
+	.max = ARRAY_SIZE(rx_ids),
+	.num = &nr_ids,
+	.ops = &param_ops_ushort,
+	.elemsize = sizeof(rx_ids[0]),
+	.elem = rx_ids,
+};
+module_param_cb(rx_ids, &qy8_rx_ops, &rx_param, 0644);
 MODULE_PARM_DESC(rx_ids, "Sub-CPU standard CAN receive IDs");
 
 /* Last stock registration per ID. Most use an all-ones eight-byte mask. */
@@ -79,6 +88,8 @@ static const struct notice notices[] = {
 
 struct scpu {
 	struct can_priv can;
+	u16 ids[ARRAY_SIZE(rx_ids)];
+	unsigned int count;
 	struct net_device *dev;
 	void __iomem *regs;
 	struct dma_chan *rx, *tx;
@@ -375,10 +386,10 @@ static int handshake(struct scpu *p)
 	ret = request(p, monitor, sizeof(monitor), false);
 	if (ret)
 		return ret;
-	for (i = 0; i < nr_ids; i++) {
-		ret = register_id(p, rx_ids[i]);
+	for (i = 0; i < p->count; i++) {
+		ret = register_id(p, p->ids[i]);
 		if (ret) {
-			netdev_err(p->dev, "registration %03x failed: %d\n", rx_ids[i], ret);
+			netdev_err(p->dev, "registration %03x failed: %d\n", p->ids[i], ret);
 			return ret;
 		}
 	}
@@ -443,7 +454,12 @@ static int scpu_open(struct net_device *dev)
 	struct dma_async_tx_descriptor *desc;
 	void __iomem *base = p->regs;
 	u16 status;
-	int ret;
+	int i, ret;
+
+	p->count = qy8_snapshot_ids(&rx_param, p->ids);
+	bitmap_zero(p->registered, CAN_SFF_MASK + 1);
+	for (i = 0; i < p->count; i++)
+		set_bit(p->ids[i], p->registered);
 
 	kfifo_reset(&p->fifo);
 	p->state = IDLE;
@@ -559,7 +575,7 @@ static int scpu_probe(struct platform_device *pdev)
 	struct device *parent = &pdev->dev;
 	struct net_device *dev;
 	struct scpu *p;
-	int i, ret;
+	int ret;
 
 	dev = alloc_candev(sizeof(*p), 1);
 	if (!dev)
@@ -567,12 +583,6 @@ static int scpu_probe(struct platform_device *pdev)
 	SET_NETDEV_DEV(dev, parent);
 	p = netdev_priv(dev);
 	p->dev = dev;
-	for (i = 0; i < nr_ids; i++) {
-		if (rx_ids[i] > CAN_SFF_MASK || test_and_set_bit(rx_ids[i], p->registered)) {
-			ret = -EINVAL;
-			goto fail;
-		}
-	}
 	init_completion(&p->sent);
 	init_waitqueue_head(&p->wait);
 	INIT_KFIFO(p->fifo);
