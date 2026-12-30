@@ -31,7 +31,12 @@
 #define STR		0x842
 #define BCR		0x844
 #define STOCK_BCR	0xf00412
+#define CLKR		0x847
 #define EIER		0x84c
+#define EIFR		0x84d
+#define RECR		0x84e
+#define TECR		0x84f
+#define ECSR		0x850
 #define AFSR		0x856
 #define TCR		0x858
 #define IER		0x860
@@ -60,6 +65,8 @@ struct qy8_can {
 	spinlock_t lock; /* Serializes the TX request and completion. */
 	bool pending;
 	bool irq_disabled;
+	u32 irq04, irq08, irq20;
+	bool irq_dumped;
 };
 
 static int qy8_mode(struct net_device *dev, u16 mode)
@@ -194,6 +201,28 @@ static void qy8_receive(struct net_device *dev, unsigned int index, u8 status)
 		netif_rx(skb);
 }
 
+/* Called with the IRQ masked, before any controller reset. */
+static void qy8_irq_diag(struct net_device *dev, u8 isr)
+{
+	struct qy8_can *priv = netdev_priv(dev);
+	void __iomem *base = priv->base;
+
+	priv->irq04 += !!(isr & BIT(2));
+	priv->irq08 += !!(isr & BIT(3));
+	priv->irq20 += !!(isr & BIT(5));
+	netdev_err(dev, "ISR=%02x IER=%02x totals 04=%u 08=%u 20=%u\n",
+		   isr, readb(base + IER), priv->irq04, priv->irq08, priv->irq20);
+	if (!priv->irq_dumped) {
+		priv->irq_dumped = true;
+		netdev_err(dev, "EIFR=%02x EIER=%02x ECSR=%02x TECR=%02x RECR=%02x\n",
+			   readb(base + EIFR), readb(base + EIER), readb(base + ECSR),
+			   readb(base + TECR), readb(base + RECR));
+		netdev_err(dev, "STR=%04x CTLR=%04x BCR=%04x%02x CLKR=%02x\n",
+			   readw(base + STR), readw(base + CTLR), readw(base + BCR),
+			   readb(base + BCR + 2), readb(base + CLKR));
+	}
+}
+
 static irqreturn_t qy8_irq(int irq, void *data)
 {
 	struct net_device *dev = data;
@@ -215,6 +244,7 @@ static irqreturn_t qy8_irq(int irq, void *data)
 	if (isr & 0x2c) {
 		priv->irq_disabled = true;
 		disable_irq_nosync(irq);
+		qy8_irq_diag(dev, isr);
 		netif_carrier_off(dev);
 		if (priv->pending)
 			dev->stats.tx_errors++;
@@ -385,6 +415,7 @@ static int qy8_probe(struct platform_device *pdev)
 	dev->netdev_ops = &qy8_ops;
 	dev->flags |= IFF_ECHO;
 	priv->can.clock.freq = clk_get_rate(clk);
+	dev_info(parent, "CAN DT clock=%u Hz\n", priv->can.clock.freq);
 	if (!priv->can.clock.freq) {
 		err = -EINVAL;
 		goto fail;

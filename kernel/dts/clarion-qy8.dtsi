@@ -103,6 +103,7 @@
 		can@ffe48000 {
 			compatible = "clarion,qy8-scpu-can";
 			reg = <0xffe48000 0x60>;
+			clocks = <&p_clk>;
 			dmas = <&hpb_dmac 16>, <&hpb_dmac 17>;
 			dma-names = "rx", "tx";
 		};

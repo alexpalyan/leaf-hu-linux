@@ -2,6 +2,7 @@
 /* Clarion QY8 sub-CPU CAN bridge over HSCIF0. */
 #include <linux/bitmap.h>
 #include <linux/can/dev.h>
+#include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/dmaengine.h>
 #include <linux/dma-mapping.h>
@@ -10,6 +11,7 @@
 #include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/platform_device.h>
 
 #include "qy8_rx_ids.h"
@@ -91,7 +93,14 @@ struct scpu {
 	u16 ids[ARRAY_SIZE(rx_ids)];
 	unsigned int count;
 	struct net_device *dev;
+	struct clk *clk;
 	void __iomem *regs;
+	const char *step;
+	u8 command;
+	u8 prefix[32];
+	unsigned int startup_bytes;
+	bool starting;
+	bool dumped;
 	struct dma_chan *rx, *tx;
 	dma_addr_t rx_dma, tx_dma;
 	u8 *ring, *wire;
@@ -113,6 +122,61 @@ struct scpu {
 	u64 status_count;
 };
 
+/* Read the provider's DT windows only on failure, before termination.
+ * DCMDR is a command port. DSTSR reports channel activity without a write.
+ */
+static void dump_dma(struct scpu *p)
+{
+	struct device_node *np = p->rx->device->dev->of_node;
+	void __iomem *channels, *common;
+	int ch;
+
+	if (!of_device_is_compatible(np, "renesas,rcar-hpb-dmac-r8a7778")) {
+		netdev_err(p->dev, "unknown DMA provider, skipping register dump\n");
+		return;
+	}
+	channels = of_iomap(np, 0);
+	common = of_iomap(np, 1);
+	if (channels) {
+		for (ch = 16; ch <= 17; ch++) {
+			void __iomem *b = channels + ch * 0x40;
+
+			netdev_err(p->dev, "HPB ch%d DSAR0=%08x DDAR0=%08x DTCR0=%08x DCR=%08x DTCSR=%08x DSTSR=%08x\n",
+				   ch, readl(b), readl(b + 4), readl(b + 8),
+				   readl(b + 0x28), readl(b + 0x20), readl(b + 0x34));
+		}
+		iounmap(channels);
+	} else {
+		netdev_err(p->dev, "HPB channel window unavailable\n");
+	}
+	if (common) {
+		netdev_err(p->dev, "HPB DINTSR0=%08x DINTMR0=%08x\n",
+			   readl(common + 0x0c), readl(common + 0x1c));
+		iounmap(common);
+	} else {
+		netdev_err(p->dev, "HPB common window unavailable\n");
+	}
+}
+
+static void startup_error(struct scpu *p, int err)
+{
+	void __iomem *b = p->regs;
+	unsigned int bytes = smp_load_acquire(&p->startup_bytes);
+
+	netdev_err(p->dev, "startup step=%s cmd=%02x err=%d RX bytes=%u first=%*ph\n",
+		   p->step, p->command, err, bytes,
+		   (int)min_t(unsigned int, bytes, sizeof(p->prefix)), p->prefix);
+	p->dumped = true;
+	dump_dma(p);
+	/* No FIFO data access. The stock write at +0x50 has no known read semantics. */
+	netdev_err(p->dev, "HSCIF0 SCSMR=%04x SCBRR=%02x SCSCR=%04x SCFSR=%04x SCFCR=%04x SCFDR=%04x SCLSR=%04x\n",
+		   readw(b), readb(b + 4), readw(b + 8), readw(b + 0x10),
+		   readw(b + 0x18), readw(b + 0x1c), readw(b + 0x24));
+	netdev_err(p->dev, "HSSRR=%04x SCDL=%04x SCCKS=%04x HSRTRGR=%04x HSTTRGR=%04x\n",
+		   readw(b + 0x40), readw(b + 0x30), readw(b + 0x34),
+		   readw(b + 0x54), readw(b + 0x58));
+}
+
 static void rx_ready(void *arg)
 {
 	struct scpu *p = arg;
@@ -127,7 +191,16 @@ static void rx_ready(void *arg)
 	end = (RING_SIZE - state.residue) % RING_SIZE;
 	dma_rmb();
 	while (p->cursor != end) {
-		if (!kfifo_put(&p->fifo, p->ring[p->cursor]))
+		u8 byte = p->ring[p->cursor];
+
+		if (READ_ONCE(p->starting)) {
+			unsigned int n = p->startup_bytes;
+
+			if (n < sizeof(p->prefix))
+				p->prefix[n] = byte;
+			smp_store_release(&p->startup_bytes, n + 1);
+		}
+		if (!kfifo_put(&p->fifo, byte))
 			p->dev->stats.rx_over_errors++;
 		p->cursor = (p->cursor + 1) % RING_SIZE;
 	}
@@ -157,6 +230,9 @@ static int send_wire(struct scpu *p, unsigned int len)
 		return cookie;
 	dma_async_issue_pending(p->tx);
 	if (!wait_for_completion_timeout(&p->sent, msecs_to_jiffies(100))) {
+		/* Preserve the stalled channel state before the existing abort. */
+		if (p->starting)
+			startup_error(p, -ETIMEDOUT);
 		dmaengine_terminate_sync(p->tx);
 		return -ETIMEDOUT;
 	}
@@ -265,6 +341,8 @@ static int consume(struct scpu *p, u8 byte)
 		good = byte == p->bcc && p->len && !p->oversized;
 		p->wire[0] = DLE;
 		p->wire[1] = good ? ACK : NAK;
+		if (p->starting)
+			p->step = good ? "ACK TX DMA" : "NAK TX DMA";
 		ret = send_wire(p, 2);
 		if (ret)
 			return ret;
@@ -316,6 +394,10 @@ static int request(struct scpu *p, const u8 *req, size_t len, bool need_reply)
 	u8 byte;
 	int ret;
 
+	if (p->starting) {
+		p->command = req[0];
+		p->step = "TX DMA";
+	}
 	ret = send_body(p, req, len);
 	if (ret)
 		return ret;
@@ -326,8 +408,11 @@ static int request(struct scpu *p, const u8 *req, size_t len, bool need_reply)
 
 		if (READ_ONCE(p->stopping))
 			return -ESHUTDOWN;
-		if (remaining <= 0)
+		if (remaining <= 0) {
+			if (p->starting)
+				p->step = acked ? "reply" : "ACK";
 			return -ETIMEDOUT;
+		}
 		if (!kfifo_get(&p->fifo, &byte)) {
 			wait_event_timeout(p->wait, !kfifo_is_empty(&p->fifo) ||
 					   READ_ONCE(p->stopping), remaining);
@@ -336,8 +421,11 @@ static int request(struct scpu *p, const u8 *req, size_t len, bool need_reply)
 		ret = consume(p, byte);
 		if (ret < 0)
 			return ret;
-		if (ret == NAK)
+		if (ret == NAK) {
+			if (p->starting)
+				p->step = "NAK";
 			return -EBADMSG;
+		}
 		if (ret == ACK)
 			acked = true;
 		else if (ret && matches(p, req))
@@ -456,6 +544,12 @@ static int scpu_open(struct net_device *dev)
 	u16 status;
 	int i, ret;
 
+	netdev_info(dev, "HSCIF0 DT reference clock=%lu Hz\n", clk_get_rate(p->clk));
+	p->dumped = false;
+	p->startup_bytes = 0;
+	p->command = 0;
+	p->step = "TEND";
+	WRITE_ONCE(p->starting, true);
 	p->count = qy8_snapshot_ids(&rx_param, p->ids);
 	bitmap_zero(p->registered, CAN_SFF_MASK + 1);
 	for (i = 0; i < p->count; i++)
@@ -468,8 +562,11 @@ static int scpu_open(struct net_device *dev)
 	WRITE_ONCE(p->stopping, false);
 	readw(base + 0x20);
 	ret = readw_poll_timeout(base + 0x10, status, status & BIT(6), 10, 100000);
-	if (ret)
+	if (ret) {
+		startup_error(p, ret);
+		WRITE_ONCE(p->starting, false);
 		return ret;
+	}
 	/* Stock HSCIF0 sequence. The divider's input clock is unknown. */
 	writew(0, base + 0x08);
 	writew(6, base + 0x18);
@@ -486,6 +583,7 @@ static int scpu_open(struct net_device *dev)
 	writew(0x2e, base + 0x08);
 	writew(0x3e, base + 0x08);
 
+	p->step = "RX DMA prepare";
 	desc = dmaengine_prep_dma_cyclic(p->rx, p->rx_dma, RING_SIZE, PLANE_SIZE,
 					 DMA_DEV_TO_MEM, DMA_CTRL_ACK | DMA_PREP_INTERRUPT);
 	if (!desc) {
@@ -494,6 +592,7 @@ static int scpu_open(struct net_device *dev)
 	}
 	desc->callback = rx_ready;
 	desc->callback_param = p;
+	p->step = "RX DMA submit";
 	p->cookie = dmaengine_submit(desc);
 	ret = dma_submit_error(p->cookie);
 	if (ret)
@@ -503,6 +602,8 @@ static int scpu_open(struct net_device *dev)
 	if (ret)
 		goto fail;
 
+	p->step = "protocol thread";
+	p->command = 0;
 	p->thread = kthread_create(protocol_thread, p, "qy8-scpu");
 	if (IS_ERR(p->thread)) {
 		ret = PTR_ERR(p->thread);
@@ -514,9 +615,13 @@ static int scpu_open(struct net_device *dev)
 	p->can.state = CAN_STATE_ERROR_ACTIVE;
 	netif_carrier_on(dev);
 	netif_start_queue(dev);
+	WRITE_ONCE(p->starting, false);
 	wake_up_process(p->thread);
 	return 0;
 fail:
+	if (!p->dumped)
+		startup_error(p, ret);
+	WRITE_ONCE(p->starting, false);
 	stop_link(p);
 	netdev_err(dev, "sub-CPU startup failed: %d\n", ret);
 	return ret;
@@ -583,6 +688,11 @@ static int scpu_probe(struct platform_device *pdev)
 	SET_NETDEV_DEV(dev, parent);
 	p = netdev_priv(dev);
 	p->dev = dev;
+	p->clk = devm_clk_get_optional(parent, NULL);
+	if (IS_ERR(p->clk)) {
+		ret = PTR_ERR(p->clk);
+		goto fail;
+	}
 	init_completion(&p->sent);
 	init_waitqueue_head(&p->wait);
 	INIT_KFIFO(p->fifo);

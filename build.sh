@@ -120,7 +120,7 @@ docker run --rm -v "${CACHE_DIR}/can-utils_2023.03.orig.tar.xz:/can.tar.xz:ro" \
     done
 '
 
-cp "$SCRIPT_DIR/tools/canlisten" "$SCRIPT_DIR/tools/tcutp" "$WORK_DIR/"
+cp "$SCRIPT_DIR/tools/canlisten" "$SCRIPT_DIR/tools/tcutp" "$SCRIPT_DIR/tools/hwdiag" "$WORK_DIR/"
 
 # 4. Format standalone FAT32 volume (HULINUX, 256 MiB)
 echo ""
@@ -144,11 +144,11 @@ docker run --rm -v "${WORK_DIR}:/work" debian:sid-slim bash -c '
     apt-get update -qq
     apt-get install -y -qq --no-install-recommends dosfstools mtools >/dev/null
     truncate -s 256M /work/fat32_hulinux.img
-    touch -d "@${SOURCE_DATE_EPOCH}" /work/README.txt /work/pppd /work/chat /work/candump /work/cansend /work/ip /work/canlisten /work/tcutp
+    touch -d "@${SOURCE_DATE_EPOCH}" /work/README.txt /work/pppd /work/chat /work/candump /work/cansend /work/ip /work/canlisten /work/tcutp /work/hwdiag
     mkfs.vfat -F 32 -n "HULINUX" -i 434C4152 --invariant /work/fat32_hulinux.img
     mcopy -m -i /work/fat32_hulinux.img /work/README.txt ::README.txt
     mmd -i /work/fat32_hulinux.img ::/bin
-    mcopy -m -i /work/fat32_hulinux.img /work/pppd /work/chat /work/candump /work/cansend /work/ip /work/canlisten /work/tcutp ::/bin/
+    mcopy -m -i /work/fat32_hulinux.img /work/pppd /work/chat /work/candump /work/cansend /work/ip /work/canlisten /work/tcutp /work/hwdiag ::/bin/
 '
 
 # 5. Assemble unified SD card image

@@ -267,7 +267,7 @@ PY
     BUSYBOX_BIN="$(find /tmp/bb_unpack_arm -type f -name busybox -print -quit)"
     cp "${BUSYBOX_BIN}" "${INITRAMFS_ROOT}/bin/busybox"
     chmod 755 "${INITRAMFS_ROOT}/bin/busybox"
-    for app in [ [[ ash awk basename cat chmod chown clear cp cut date dd df dmesg \
+    for app in [ [[ ash awk basename cat chmod chown clear cp cut date dd df devmem dmesg \
                echo env expr false find free grep head hexdump hostname id kill ln \
                ls md5sum mkdir mknod mktemp mount mv pidof ping printenv printf ps \
                pwd readlink reboot rm rmdir sed sh sha256sum sleep sort stat sync \

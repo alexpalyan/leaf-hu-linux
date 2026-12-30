@@ -188,17 +188,24 @@ Bring the interface down and up to reconnect.
 With HULINUX mounted, run these commands from the QY8 shell:
 
 ```sh
+sh /mnt/hulinux/bin/hwdiag          # read-only register snapshot and dmesg
 sh /mnt/hulinux/bin/canlisten       # 60 seconds, or Ctrl-C
 sh /mnt/hulinux/bin/canlisten 20    # custom duration in seconds
 sh /mnt/hulinux/bin/tcutp can0      # can0, can1, or both (default)
 ```
 
-`canlisten` records timestamped frames on both links with the configured
-filters and prints counts by interface and ID. It sends no application
-frames. The active controller can acknowledge traffic, and opening can1
-registers IDs with the sub-CPU. Both commands restore the initial up/down
-state and sync numbered logs under `/mnt/hulinux/logs/`, starting at
-`canlisten-0001.log` and `tcutp-0001.log`.
+Run `hwdiag` before opening either link and again after `canlisten`.
+It reads a fixed list of QY8 clock, serial, CAN and DMA registers and saves
+the kernel log in `/mnt/hulinux/logs/hwdiag-NNNN.log`. A failed can1 startup
+also records the protocol step, RX prefix and registers before teardown.
+The kernel reports clock rates from the device tree.
+
+`canlisten` logs each link attempt independently and captures timestamped
+frames on every link that came up. It prints counts by link and ID and
+appends link statistics and `dmesg` even if both opens fail. It sends no
+application frames. The controller can acknowledge traffic, and opening
+can1 registers IDs with the sub-CPU. The commands restore the original link
+state and sync numbered logs under `/mnt/hulinux/logs/`.
 
 Write distinct standard IDs to `/sys/module/qy8_can/parameters/rx_ids`
 (up to 32) or `/sys/module/qy8_scpu/parameters/rx_ids` (up to 60).

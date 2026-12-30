@@ -1,0 +1,93 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+
+[ "$#" -eq 0 ] || { echo "Usage: hwdiag" >&2; exit 2; }
+
+logs=/mnt/hulinux/logs
+mkdir -p "$logs"
+n=1
+while :; do
+    log=$(printf '%s/hwdiag-%04d.log' "$logs" "$n")
+    [ -e "$log" ] || break
+    n=$((n + 1))
+done
+(set -C; : > "$log")
+echo "Log: $log"
+
+finish() {
+    rc=$?
+    trap - 0
+    trap '' INT TERM HUP
+    echo "# dmesg" >> "$log" || rc=1
+    dmesg >> "$log" 2>&1 || rc=1
+    sync || rc=1
+    exit "$rc"
+}
+trap finish 0
+trap 'exit 1' INT TERM HUP
+
+# Exactly two devmem arguments select a read. Keep each access in a child
+# so an inaccessible register can be identified in the log.
+sample() {
+    printf '%s %s %s ' "$1" "$2" "$3"
+    /bin/devmem "$2" "$3" || { echo "read failed ($?)"; failed=1; }
+}
+
+failed=0
+{
+    date -u '+# %Y-%m-%d %H:%M:%S UTC'
+    echo "# Register address width value"
+    sample MODEMR         0xFFCC0020 32
+    sample MSTPCR0        0xFFC80030 32
+    sample MSTPCR1        0xFFC80034 32
+    sample MSTPCR3        0xFFC8003C 32
+    sample MSTPCR4        0xFFC80050 32
+    sample MSTPCR5        0xFFC80054 32
+    sample MSTPCR6        0xFFC80058 32
+
+    # HSCIF0: exclude FIFO ports and the unidentified write at +0x50.
+    sample SCSMR          0xFFE48000 16
+    sample SCBRR          0xFFE48004 8
+    sample SCSCR          0xFFE48008 16
+    sample SCFSR          0xFFE48010 16
+    sample SCFCR          0xFFE48018 16
+    sample SCFDR          0xFFE4801C 16
+    sample SCLSR          0xFFE48024 16
+    sample HSSRR          0xFFE48040 16
+    sample SCDL           0xFFE48030 16
+    sample SCCKS          0xFFE48034 16
+    sample HSRTRGR        0xFFE48054 16
+    sample HSTTRGR        0xFFE48058 16
+
+    # CAN: match the driver's halfword and byte accesses.
+    sample CTLR           0xFFFD1840 16
+    sample STR            0xFFFD1842 16
+    sample BCR_HI         0xFFFD1844 16
+    sample BCR_LO         0xFFFD1846 8
+    sample CLKR           0xFFFD1847 8
+    sample EIER           0xFFFD184C 8
+    sample EIFR           0xFFFD184D 8
+    sample RECR           0xFFFD184E 8
+    sample TECR           0xFFFD184F 8
+    sample ECSR           0xFFFD1850 8
+    sample IER            0xFFFD1860 8
+    sample ISR            0xFFFD1861 8
+
+    # HPB-DMAC: no command, reset, stop or interrupt-clear ports.
+    sample 16.DSAR0       0xFFC08400 32
+    sample 16.DDAR0       0xFFC08404 32
+    sample 16.DTCR0       0xFFC08408 32
+    sample 16.DCR         0xFFC08428 32
+    sample 16.DTCSR       0xFFC08420 32
+    sample 16.DSTSR       0xFFC08434 32
+    sample 17.DSAR0       0xFFC08440 32
+    sample 17.DDAR0       0xFFC08444 32
+    sample 17.DTCR0       0xFFC08448 32
+    sample 17.DCR         0xFFC08468 32
+    sample 17.DTCSR       0xFFC08460 32
+    sample 17.DSTSR       0xFFC08474 32
+    sample DINTSR0        0xFFC0900C 32
+    sample DINTMR0        0xFFC0901C 32
+} >> "$log" 2>&1
+exit "$failed"

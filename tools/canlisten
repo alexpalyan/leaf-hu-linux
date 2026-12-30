@@ -43,10 +43,17 @@ finish() {
         kill "$dump" 2>/dev/null || :
         wait "$dump" || rc=1
     fi
+    # Record live counters before down resets the controller.
+    for dev in can0 can1; do
+        echo "# ip -d -s link show $dev" >> "$log" || rc=1
+        "$bin/ip" -d -s link show dev "$dev" >> "$log" 2>&1 || rc=1
+    done
     for dev in $raised; do
         "$bin/ip" link set "$dev" down || rc=1
     done
     date -u '+# Finished %Y-%m-%d %H:%M:%S UTC' >> "$log" || rc=1
+    echo "# dmesg" >> "$log" || rc=1
+    dmesg >> "$log" 2>&1 || rc=1
     sync || rc=1
     echo "Interface ID frames"
     awk '
@@ -62,16 +69,31 @@ trap finish 0
 trap 'exit 0' INT
 trap 'exit 1' TERM HUP
 
-for dev in can0 can1; do
-    flags=$(cat "/sys/class/net/$dev/flags")
-    if [ $((flags & 1)) -eq 0 ]; then
-        raised="$dev $raised"
-        "$bin/ip" link set "$dev" up
-    fi
-done
-
 date -u '+# Started %Y-%m-%d %H:%M:%S UTC' >> "$log"
-"$bin/candump" -L can0 can1 >> "$log" &
+set --
+for dev in can0 can1; do
+    if ! flags=$(cat "/sys/class/net/$dev/flags" 2>> "$log"); then
+        echo "# $dev: cannot read flags" >> "$log"
+        continue
+    fi
+    if [ $((flags & 1)) -ne 0 ]; then
+        echo "# $dev: already up" >> "$log"
+    elif "$bin/ip" link set "$dev" up >> "$log" 2>&1; then
+        raised="$dev $raised"
+        echo "# $dev: up OK" >> "$log"
+    else
+        echo "# $dev: up failed ($?)" >> "$log"
+        echo "$dev: up failed, see $log" >&2
+        continue
+    fi
+    set -- "$@" "$dev"
+done
+if [ "$#" -eq 0 ]; then
+    echo "No CAN interface available" >&2
+    exit 1
+fi
+
+"$bin/candump" -L "$@" >> "$log" 2>&1 &
 dump=$!
 sleep "$seconds" &
 timer=$!
