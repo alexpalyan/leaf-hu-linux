@@ -10,6 +10,7 @@
 #include <linux/iopoll.h>
 #include <linux/kfifo.h>
 #include <linux/kthread.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -33,6 +34,24 @@
 #define CAN_STATUS	0x64
 #define CAN_RECEIVE	0x65
 #define RESPONSE_MS	500
+#define HELLO_GAP_MS	40
+
+static unsigned int hello_timeout_ms = 30000;
+static unsigned int hello_period_ms = 1000;
+
+static int set_hello_ms(const char *val, const struct kernel_param *kp)
+{
+	return param_set_uint_minmax(val, kp, 100, 300000);
+}
+
+static const struct kernel_param_ops hello_ms_ops = {
+	.set = set_hello_ms,
+	.get = param_get_uint,
+};
+module_param_cb(hello_timeout_ms, &hello_ms_ops, &hello_timeout_ms, 0644);
+MODULE_PARM_DESC(hello_timeout_ms, "Total HELLO timeout in ms on next up (100..300000)");
+module_param_cb(hello_period_ms, &hello_ms_ops, &hello_period_ms, 0644);
+MODULE_PARM_DESC(hello_period_ms, "HELLO pair start interval in ms on next up (100..300000)");
 
 #define SCFCR_MCE	BIT(3)
 
@@ -128,6 +147,9 @@ struct scpu {
 	u8 prefix[32];
 	unsigned int startup_bytes;
 	bool starting;
+	bool link_stopped;
+	unsigned int timeout_ms;
+	unsigned int period_ms;
 	bool dumped;
 	struct dma_chan *rx, *tx;
 	dma_addr_t rx_dma, tx_dma;
@@ -416,46 +438,128 @@ static bool matches(struct scpu *p, const u8 *req)
 	}
 }
 
-/* Process incoming traffic even while a request is awaiting its reply. */
-static int request(struct scpu *p, const u8 *req, size_t len, bool need_reply)
+/* -ETIME ends a receive window. A TX DMA timeout from consume() is fatal. */
+static int next_event(struct scpu *p, unsigned long deadline)
 {
-	unsigned long deadline;
-	bool acked = false, replied = !need_reply;
 	u8 byte;
 	int ret;
 
-	if (p->starting) {
-		p->command = req[0];
-		p->step = "TX DMA";
-	}
-	ret = send_body(p, req, len);
-	if (ret)
-		return ret;
-
-	deadline = jiffies + msecs_to_jiffies(RESPONSE_MS);
-	while (!acked || !replied) {
+	for (;;) {
 		long remaining = deadline - jiffies;
 
 		if (READ_ONCE(p->stopping))
 			return -ESHUTDOWN;
-		if (remaining <= 0) {
-			if (p->starting)
-				p->step = acked ? "reply" : "ACK";
-			return -ETIMEDOUT;
-		}
+		if (remaining <= 0)
+			return -ETIME;
 		if (!kfifo_get(&p->fifo, &byte)) {
 			wait_event_timeout(p->wait, !kfifo_is_empty(&p->fifo) ||
 					   READ_ONCE(p->stopping), remaining);
 			continue;
 		}
 		ret = consume(p, byte);
-		if (ret < 0)
-			return ret;
 		if (ret == NAK) {
 			if (p->starting)
 				p->step = "NAK";
 			return -EBADMSG;
 		}
+		return ret;
+	}
+}
+
+/*
+ * Keep parsing during the long gap: a late version belongs to this open.
+ * HELLO has no sequence field, so the attempt number is the last one sent.
+ */
+static int hello(struct scpu *p)
+{
+	const u8 msg[] = { HELLO };
+	unsigned long period = msecs_to_jiffies(p->period_ms);
+	unsigned long deadline = jiffies + msecs_to_jiffies(p->timeout_ms);
+	unsigned long pair_start = 0, next = jiffies;
+	unsigned int attempt = 0;
+	bool acked = false, replied = false;
+	int ret;
+
+	p->command = HELLO;
+	while (!acked || !replied) {
+		unsigned long now = jiffies;
+
+		if (READ_ONCE(p->stopping))
+			return -ESHUTDOWN;
+		if (time_after_eq(now, deadline)) {
+			p->step = acked ? "reply" : "ACK";
+			netdev_err(p->dev, "HELLO timeout attempts=%u boot_ms=%lld ACK=%d version=%d\n",
+				   attempt, ktime_to_ms(ktime_get_boottime()), acked, replied);
+			return -ETIMEDOUT;
+		}
+		if (!replied && time_after_eq(now, next) &&
+		    (!attempt || kfifo_is_empty(&p->fifo))) {
+			if (!(attempt & 1))
+				pair_start = now;
+			attempt++;
+			netdev_info(p->dev, "HELLO attempt=%u boot_ms=%lld\n",
+				    attempt, ktime_to_ms(ktime_get_boottime()));
+			p->step = "TX DMA";
+			ret = send_body(p, msg, sizeof(msg));
+			if (ret)
+				return ret;
+			next = (attempt & 1) ? jiffies + msecs_to_jiffies(HELLO_GAP_MS) :
+					     pair_start + period;
+			continue;
+		}
+
+		/*
+		 * Drain already queued bytes before retransmission, even if
+		 * the retry timer fired while the worker was asleep.
+		 */
+		if (!replied && time_after(next, now) && time_before(next, deadline))
+			ret = next_event(p, next);
+		else
+			ret = next_event(p, deadline);
+		if (ret == -ETIME)
+			continue;
+		if (ret < 0)
+			return ret;
+		if (ret == ACK && !acked) {
+			acked = true;
+			netdev_info(p->dev, "HELLO ACK attempt=%u boot_ms=%lld\n",
+				    attempt, ktime_to_ms(ktime_get_boottime()));
+		} else if (!replied && ret == VERSION_MSG && matches(p, msg)) {
+			replied = true;
+			netdev_info(p->dev, "HELLO reply=24 attempt=%u boot_ms=%lld\n",
+				    attempt, ktime_to_ms(ktime_get_boottime()));
+		}
+	}
+	return 0;
+}
+
+/* Process incoming traffic even while a request is awaiting its reply. */
+static int request(struct scpu *p, const u8 *req, size_t len, bool need_reply)
+{
+	unsigned long deadline;
+	bool acked = false, replied = !need_reply;
+	int ret;
+
+	if (p->starting) {
+		p->command = req[0];
+		p->step = "TX DMA";
+	}
+	if (READ_ONCE(p->stopping))
+		return -ESHUTDOWN;
+	ret = send_body(p, req, len);
+	if (ret)
+		return ret;
+
+	deadline = jiffies + msecs_to_jiffies(RESPONSE_MS);
+	while (!acked || !replied) {
+		ret = next_event(p, deadline);
+		if (ret == -ETIME) {
+			if (p->starting)
+				p->step = acked ? "reply" : "ACK";
+			return -ETIMEDOUT;
+		}
+		if (ret < 0)
+			return ret;
 		if (ret == ACK)
 			acked = true;
 		else if (ret && matches(p, req))
@@ -490,12 +594,11 @@ static int register_id(struct scpu *p, u16 id)
 
 static int handshake(struct scpu *p)
 {
-	const u8 hello[] = { HELLO };
 	const u8 ready[] = { 0x25 };
 	const u8 monitor[] = { 0x61, 3 };
 	int i, ret;
 
-	ret = request(p, hello, sizeof(hello), true);
+	ret = hello(p);
 	if (ret)
 		return ret;
 	ret = request(p, ready, sizeof(ready), false);
@@ -514,12 +617,51 @@ static int handshake(struct scpu *p)
 	return 0;
 }
 
+static void stop_link(struct scpu *p)
+{
+	/* ndo_stop joins the worker before cleaning up an aborted start. */
+	if (p->link_stopped)
+		return;
+	p->link_stopped = true;
+	writew(0, p->regs + 0x08);
+	dmaengine_terminate_sync(p->rx);
+	dmaengine_terminate_sync(p->tx);
+}
+
 static int protocol_thread(void *data)
 {
 	struct scpu *p = data;
 	struct net_device *dev = p->dev;
 	u8 byte;
-	int ret = 0;
+	int ret;
+
+	/*
+	 * ndo_open holds RTNL. Wait here so a concurrent down can cancel
+	 * startup. Keep the queue stopped until all registrations succeed.
+	 */
+	ret = handshake(p);
+	if (ret) {
+		if (!READ_ONCE(p->stopping)) {
+			if (!p->dumped)
+				startup_error(p, ret);
+			netdev_err(dev, "sub-CPU startup failed: %d\n", ret);
+		}
+		WRITE_ONCE(p->starting, false);
+		stop_link(p);
+		netif_dormant_off(dev);
+		wait_event(p->wait, kthread_should_stop());
+		return 0;
+	}
+
+	WRITE_ONCE(p->starting, false);
+	if (!READ_ONCE(p->stopping)) {
+		p->can.state = CAN_STATE_ERROR_ACTIVE;
+		netif_carrier_on(dev);
+		netif_start_queue(dev);
+		netif_dormant_off(dev);
+		netdev_info(dev, "sub-CPU ready boot_ms=%lld\n",
+			    ktime_to_ms(ktime_get_boottime()));
+	}
 
 	while (!kthread_should_stop()) {
 		if (smp_load_acquire(&p->queued)) {
@@ -549,21 +691,15 @@ static int protocol_thread(void *data)
 		}
 	}
 	/* A late 51 reply is indistinguishable from the next TX reply. */
-	if (ret < 0 && !READ_ONCE(p->stopping)) {
+	if (ret < 0) {
 		netif_carrier_off(dev);
 		netif_tx_disable(dev);
 		p->can.state = CAN_STATE_STOPPED;
-		netdev_err(dev, "link failed (%d), cycle interface to reconnect\n", ret);
+		if (!READ_ONCE(p->stopping))
+			netdev_err(dev, "link failed (%d), cycle interface to reconnect\n", ret);
 		wait_event(p->wait, kthread_should_stop());
 	}
 	return 0;
-}
-
-static void stop_link(struct scpu *p)
-{
-	writew(0, p->regs + 0x08);
-	dmaengine_terminate_sync(p->rx);
-	dmaengine_terminate_sync(p->tx);
 }
 
 static int scpu_open(struct net_device *dev)
@@ -575,7 +711,11 @@ static int scpu_open(struct net_device *dev)
 	int i, ret;
 
 	netdev_info(dev, "HSCIF0 DT reference clock=%lu Hz\n", clk_get_rate(p->clk));
+	kernel_param_lock(THIS_MODULE);
+	p->timeout_ms = hello_timeout_ms;
+	p->period_ms = hello_period_ms;
 	p->open_scfcr = READ_ONCE(scfcr);
+	kernel_param_unlock(THIS_MODULE);
 	p->dumped = false;
 	p->startup_bytes = 0;
 	p->command = 0;
@@ -602,6 +742,7 @@ static int scpu_open(struct net_device *dev)
 	 * serial_scif.dll (0xefa48870..0xefa48930) waits after SetBaudRate,
 	 * releases both FIFO resets with MCE set, then arms RX before TE/RE.
 	 */
+	p->link_stopped = false;
 	writew(0, base + 0x08);
 	writew(6, base + 0x18);
 	readw(base + 0x10);
@@ -634,9 +775,6 @@ static int scpu_open(struct net_device *dev)
 	dma_async_issue_pending(p->rx);
 	writew(0x2e, base + 0x08);
 	writew(0x3e, base + 0x08);
-	ret = handshake(p);
-	if (ret)
-		goto fail;
 
 	p->step = "protocol thread";
 	p->command = 0;
@@ -645,13 +783,10 @@ static int scpu_open(struct net_device *dev)
 		ret = PTR_ERR(p->thread);
 		goto fail;
 	}
-	/* The sub-CPU manages CAN timing, so there is no local bitrate
-	 * for open_candev() to validate.
-	 */
-	p->can.state = CAN_STATE_ERROR_ACTIVE;
-	netif_carrier_on(dev);
-	netif_start_queue(dev);
-	WRITE_ONCE(p->starting, false);
+	/* Opening accepts the request; carrier signals protocol readiness. */
+	netif_carrier_off(dev);
+	netif_stop_queue(dev);
+	netif_dormant_on(dev);
 	wake_up_process(p->thread);
 	return 0;
 fail:
@@ -669,9 +804,11 @@ static int scpu_stop(struct net_device *dev)
 
 	WRITE_ONCE(p->stopping, true);
 	kthread_stop(p->thread);
+	WRITE_ONCE(p->starting, false);
 	netif_tx_disable(dev);
 	stop_link(p);
 	netif_carrier_off(dev);
+	netif_dormant_off(dev);
 	p->can.state = CAN_STATE_STOPPED;
 	close_candev(dev);
 	return 0;
@@ -684,7 +821,7 @@ static netdev_tx_t scpu_xmit(struct sk_buff *skb, struct net_device *dev)
 
 	if (can_dev_dropped_skb(dev, skb))
 		return NETDEV_TX_OK;
-	if (cf->can_id & ~CAN_SFF_MASK) {
+	if (!netif_carrier_ok(dev) || (cf->can_id & ~CAN_SFF_MASK)) {
 		dev->stats.tx_dropped++;
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;

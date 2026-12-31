@@ -597,6 +597,31 @@ static int mount_hulinux(void)
     return 0;
 }
 
+/* The shell and USB inventory must not wait for the sub-CPU. */
+static void start_can1_probe(void)
+{
+    pid_t child = fork();
+
+    if (child < 0) {
+        dual_printf("[INIT] can1 fork failed: %d\n", errno);
+        return;
+    }
+    if (child == 0) {
+        const struct timespec target = { .tv_sec = 5 };
+        int ret;
+
+        do {
+            ret = clock_nanosleep(CLOCK_BOOTTIME, TIMER_ABSTIME, &target, NULL);
+        } while (ret == EINTR);
+        if (ret) {
+            dprintf(STDERR_FILENO, "[INIT] can1 boot delay failed: %d\n", ret);
+            _exit(1);
+        }
+        execl("/bin/sh", "sh", "/sbin/can1-boot", (char *)NULL);
+        dprintf(STDERR_FILENO, "[INIT] cannot start can1 probe: %d\n", errno);
+        _exit(127);
+    }
+}
 #endif
 
 int main(int argc, char *argv[])
@@ -705,7 +730,8 @@ int main(int argc, char *argv[])
 
     screen_fd = open("/dev/tty0", O_WRONLY | O_NOCTTY | O_CLOEXEC);
     serial_fd = open("/dev/ttySC0", O_WRONLY | O_NOCTTY | O_CLOEXEC);
-    mount_hulinux();
+    if (mount_hulinux() == 0)
+        start_can1_probe();
     print_usb_inventory();
 #endif
 
@@ -763,7 +789,12 @@ int main(int argc, char *argv[])
                 pid_t waited;
 
                 do {
+#if defined(__arm__)
+                    /* Reap the boot probe while the interactive shell runs. */
+                    waited = waitpid(-1, &status, 0);
+#else
                     waited = waitpid(pid, &status, 0);
+#endif
                     if (waited < 0 && errno == EINTR) {
 #if defined(__sh__)
                         handle_power_action();
@@ -771,7 +802,8 @@ int main(int argc, char *argv[])
                         handle_power_action();
 #endif
                     }
-                } while (waited < 0 && errno == EINTR);
+                } while ((waited > 0 && waited != pid) ||
+                         (waited < 0 && errno == EINTR));
 
 #if defined(__sh__)
                 dual_printf("\n[INIT] Shell exited (status %d). Restarting in 1 second...\n", status);

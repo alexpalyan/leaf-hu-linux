@@ -154,6 +154,22 @@ traffic. There is no listen-only or accept-all mode.
 
 #### Vehicle CAN through the sub-CPU
 
+On QY8 with HULINUX mounted, init requests `can1` up in the background at
+five seconds of kernel uptime (or as soon as the mount finishes if later).
+See `/mnt/hulinux/logs/can1-boot-NNNN.log` for boot time, driver messages,
+link state and RX counters. `canlisten` leaves an already-up interface up.
+
+Link startup is asynchronous. While the protocol thread waits, `dormant` is
+1 and carrier is off. Check `/sys/class/net/can1/carrier` for 1 before using
+the link. If startup fails, the link stays administratively up with carrier
+and dormant both 0. Cycle it down/up to retry. A down cancels pending startup.
+
+HELLO pairs start every 1000 ms, with a 40 ms gap inside a pair. The first
+valid version and transport ACK end the HELLO phase. The total HELLO budget
+defaults to 30000 ms. Change `hello_period_ms` and `hello_timeout_ms` under
+`/sys/module/qy8_scpu/parameters/` (100..300000 ms) before the next open.
+Driver logs use milliseconds since Linux boot and the last attempt sent.
+
 On QY8, HSCIF0 and HPB DMA channels 16/17 carry the vehicle link. The
 sub-CPU owns the bus timing. Bring up the bridge on an authorized bench:
 
@@ -193,14 +209,14 @@ sh /mnt/hulinux/bin/canlisten       # 60 seconds, or Ctrl-C
 sh /mnt/hulinux/bin/canlisten 20    # custom duration in seconds
 ```
 
-Run `hwdiag` before opening either link and again after `canlisten`.
+Run `hwdiag` before and after `canlisten`.
 It reads QY8 clock, serial (including SCSPTR), pin mux, GPIO0-4, CAN and
 DMA registers and saves the kernel log in `/mnt/hulinux/logs/hwdiag-NNNN.log`. A failed can1 startup
 also records the protocol step, RX prefix and registers before teardown.
 The kernel reports clock rates from the device tree.
 
 `canlisten` logs each link attempt independently and captures timestamped
-frames on every link that came up. It prints counts by link and ID and
+frames on each administratively up link. It prints counts by link and ID and
 appends link statistics and `dmesg` even if both opens fail. It sends no
 application frames. The controller can acknowledge traffic, and opening
 can1 registers IDs with the sub-CPU. The commands restore the original link
@@ -214,6 +230,7 @@ To compare HSCIF0 flow control, start with can1 down. Run `canlisten` at
 the stock setting (`0x08`, hardware RTS/CTS), then repeat without MCE:
 
 ```sh
+/mnt/hulinux/bin/ip link set can1 down
 sh /mnt/hulinux/bin/canlisten 20
 echo 0x00 > /sys/module/qy8_scpu/parameters/scfcr
 sh /mnt/hulinux/bin/canlisten 20

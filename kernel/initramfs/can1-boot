@@ -1,0 +1,81 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# QY8 init starts this once at boot second five, after mounting HULINUX.
+set -eu
+
+bin=/mnt/hulinux/bin
+logs=/mnt/hulinux/logs
+iface=/sys/class/net/can1
+params=/sys/module/qy8_scpu/parameters
+mkdir -p "$logs"
+n=1
+while :; do
+    log=$(printf '%s/can1-boot-%04d.log' "$logs" "$n")
+    [ -e "$log" ] || break
+    n=$((n + 1))
+done
+(set -C; : > "$log")
+echo "[INIT] can1 log: $log"
+
+stamp() {
+    read -r uptime rest < /proc/uptime
+    echo "# boot_s=$uptime $1"
+}
+
+snapshot() {
+    stamp "$1"
+    "$bin/ip" -d -s link show dev can1 || :
+    for attr in flags operstate carrier dormant statistics/rx_packets statistics/rx_bytes; do
+        if value=$(cat "$iface/$attr" 2>/dev/null); then
+            echo "$attr=$value"
+        fi
+    done
+}
+
+# Open the FAT log only for snapshots, so it can be unmounted during a wait.
+finish() {
+    rc=$?
+    trap - 0
+    {
+        snapshot "result rc=$rc"
+        echo "# dmesg"
+        dmesg | grep -Ei "can1|scpu" || :
+    } >> "$log" 2>&1
+    sync
+    exit "$rc"
+}
+trap finish 0
+
+{
+    stamp "ip link set can1 up"
+    for key in scfcr hello_timeout_ms hello_period_ms; do
+        echo "$key=$(cat "$params/$key")"
+    done
+} >> "$log" 2>&1
+if "$bin/ip" link set can1 up >> "$log" 2>&1; then
+    stamp "up accepted" >> "$log"
+    sync
+else
+    exit "$?"
+fi
+
+# ndo_open arms DMA and returns. Dormant covers HELLO and registration.
+# Allow time for the 60 possible registration replies and the rest of startup.
+timeout=$(cat "$params/hello_timeout_ms")
+left=$((timeout / 1000 + 50))
+while :; do
+    dormant=$(cat "$iface/dormant" 2>> "$log") || exit 1
+    [ "$dormant" = 1 ] || break
+    if [ "$left" -le 0 ]; then
+        echo "# startup still pending" >> "$log"
+        exit 1
+    fi
+    sleep 1
+    left=$((left - 1))
+done
+if [ "$(cat "$iface/carrier" 2>> "$log")" != 1 ]; then
+    echo "# can1 has no carrier; cycle down/up to retry" >> "$log"
+    exit 1
+fi
+snapshot "ready" >> "$log" 2>&1
+sleep 2

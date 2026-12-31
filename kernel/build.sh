@@ -276,6 +276,7 @@ PY
         ln -sf busybox "${INITRAMFS_ROOT}/bin/${app}"
     done
     install -m 755 /src/initramfs/shutdown "${INITRAMFS_ROOT}/sbin/shutdown"
+    install -m 755 /src/initramfs/can1-boot "${INITRAMFS_ROOT}/sbin/can1-boot"
 
     echo "[CONTAINER] Compiling QY8 /init..."
     arm-linux-gnueabihf-gcc -D_TIME_BITS=64 -D_FILE_OFFSET_BITS=64 \
