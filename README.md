@@ -194,8 +194,8 @@ sh /mnt/hulinux/bin/canlisten 20    # custom duration in seconds
 ```
 
 Run `hwdiag` before opening either link and again after `canlisten`.
-It reads a fixed list of QY8 clock, serial, CAN and DMA registers and saves
-the kernel log in `/mnt/hulinux/logs/hwdiag-NNNN.log`. A failed can1 startup
+It reads QY8 clock, serial (including SCSPTR), pin mux, GPIO0-4, CAN and
+DMA registers and saves the kernel log in `/mnt/hulinux/logs/hwdiag-NNNN.log`. A failed can1 startup
 also records the protocol step, RX prefix and registers before teardown.
 The kernel reports clock rates from the device tree.
 
@@ -209,6 +209,21 @@ state and sync numbered logs under `/mnt/hulinux/logs/`.
 The diagnostic card image omits `tcutp` and `cansend` so it has no manual
 CAN transmit tool. Its `canlisten` dependencies (`candump` and `ip`) remain
 in `/bin` alongside `hwdiag`.
+
+To compare HSCIF0 flow control, start with can1 down. Run `canlisten` at
+the stock setting (`0x08`, hardware RTS/CTS), then repeat without MCE:
+
+```sh
+sh /mnt/hulinux/bin/canlisten 20
+echo 0x00 > /sys/module/qy8_scpu/parameters/scfcr
+sh /mnt/hulinux/bin/canlisten 20
+echo 0x08 > /sys/module/qy8_scpu/parameters/scfcr
+```
+
+Only `0x00` and `0x08` are accepted. The next can1 open applies the value.
+If can1 is already up, bring it down first with
+`/mnt/hulinux/bin/ip link set can1 down`. Compare the numbered logs for
+the requested SCFCR, its readback and SCSPTR on failure.
 
 Write distinct standard IDs to `/sys/module/qy8_can/parameters/rx_ids`
 (up to 32) or `/sys/module/qy8_scpu/parameters/rx_ids` (up to 60).

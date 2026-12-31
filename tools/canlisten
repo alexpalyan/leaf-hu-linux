@@ -70,6 +70,11 @@ trap 'exit 0' INT
 trap 'exit 1' TERM HUP
 
 date -u '+# Started %Y-%m-%d %H:%M:%S UTC' >> "$log"
+scfcr=/sys/module/qy8_scpu/parameters/scfcr
+value=
+if value=$(cat "$scfcr" 2>> "$log"); then
+    printf '# can1 SCFCR parameter for next up: 0x%02x\n' "$value" >> "$log"
+fi
 set --
 for dev in can0 can1; do
     if ! flags=$(cat "/sys/class/net/$dev/flags" 2>> "$log"); then
@@ -84,6 +89,14 @@ for dev in can0 can1; do
     else
         echo "# $dev: up failed ($?)" >> "$log"
         echo "$dev: up failed, see $log" >&2
+        if [ "$dev" = can1 ] && [ -w "$scfcr" ]; then
+            case "$value" in
+                8) other=0x00 ;;
+                0) other=0x08 ;;
+                *) continue ;;
+            esac
+            echo "To compare after capture: echo $other > $scfcr; sh $bin/canlisten $seconds" >&2
+        fi
         continue
     fi
     set -- "$@" "$dev"

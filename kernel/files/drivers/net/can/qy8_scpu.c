@@ -4,6 +4,7 @@
 #include <linux/can/dev.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/dmaengine.h>
 #include <linux/dma-mapping.h>
 #include <linux/iopoll.h>
@@ -32,6 +33,32 @@
 #define CAN_STATUS	0x64
 #define CAN_RECEIVE	0x65
 #define RESPONSE_MS	500
+
+#define SCFCR_MCE	BIT(3)
+
+static ushort scfcr = SCFCR_MCE;
+
+static int set_scfcr(const char *val, const struct kernel_param *kp)
+{
+	u16 value;
+	int ret;
+
+	ret = kstrtou16(val, 0, &value);
+	if (ret)
+		return ret;
+	if (value != 0 && value != SCFCR_MCE)
+		return -EINVAL;
+
+	WRITE_ONCE(*(ushort *)kp->arg, value);
+	return 0;
+}
+
+static const struct kernel_param_ops scfcr_ops = {
+	.set = set_scfcr,
+	.get = param_get_ushort,
+};
+module_param_cb(scfcr, &scfcr_ops, &scfcr, 0644);
+MODULE_PARM_DESC(scfcr, "HSCIF0 FIFO control on next open: 8 (stock MCE) or 0 (no MCE)");
 
 static ushort rx_ids[60] = {
 	0x002, 0x180, 0x1f9, 0x260, 0x280, 0x284, 0x285, 0x286,
@@ -95,6 +122,7 @@ struct scpu {
 	struct net_device *dev;
 	struct clk *clk;
 	void __iomem *regs;
+	u16 open_scfcr;
 	const char *step;
 	u8 command;
 	u8 prefix[32];
@@ -169,6 +197,8 @@ static void startup_error(struct scpu *p, int err)
 	p->dumped = true;
 	dump_dma(p);
 	/* No FIFO data access. The stock write at +0x50 has no known read semantics. */
+	netdev_err(p->dev, "HSCIF0 SCSPTR=%04x requested SCFCR=%04x\n",
+		   readw(b + 0x20), p->open_scfcr);
 	netdev_err(p->dev, "HSCIF0 SCSMR=%04x SCBRR=%02x SCSCR=%04x SCFSR=%04x SCFCR=%04x SCFDR=%04x SCLSR=%04x\n",
 		   readw(b), readb(b + 4), readw(b + 8), readw(b + 0x10),
 		   readw(b + 0x18), readw(b + 0x1c), readw(b + 0x24));
@@ -545,6 +575,7 @@ static int scpu_open(struct net_device *dev)
 	int i, ret;
 
 	netdev_info(dev, "HSCIF0 DT reference clock=%lu Hz\n", clk_get_rate(p->clk));
+	p->open_scfcr = READ_ONCE(scfcr);
 	p->dumped = false;
 	p->startup_bytes = 0;
 	p->command = 0;
@@ -568,8 +599,8 @@ static int scpu_open(struct net_device *dev)
 		return ret;
 	}
 	/*
-	 * serial_scif.dll at 0xefa488b4 releases both FIFO resets and
-	 * sets MCE after HSTTRGR, before enabling TX and RX.
+	 * serial_scif.dll (0xefa48870..0xefa48930) waits after SetBaudRate,
+	 * releases both FIFO resets with MCE set, then arms RX before TE/RE.
 	 */
 	writew(0, base + 0x08);
 	writew(6, base + 0x18);
@@ -580,12 +611,11 @@ static int scpu_open(struct net_device *dev)
 	writew(0x800f, base + 0x40);
 	writew(0, base + 0x34);
 	writew(0x30, base + 0x30);
+	usleep_range(105000, 106000);
 	writew(0x64, base + 0x50);
 	writew(0x40, base + 0x54);
 	writew(0, base + 0x58);
-	writew(0x08, base + 0x18); /* SCFCR: MCE, TFRST and RFRST clear */
-	writew(0x2e, base + 0x08);
-	writew(0x3e, base + 0x08);
+	writew(p->open_scfcr, base + 0x18);
 
 	p->step = "RX DMA prepare";
 	desc = dmaengine_prep_dma_cyclic(p->rx, p->rx_dma, RING_SIZE, PLANE_SIZE,
@@ -602,6 +632,8 @@ static int scpu_open(struct net_device *dev)
 	if (ret)
 		goto fail;
 	dma_async_issue_pending(p->rx);
+	writew(0x2e, base + 0x08);
+	writew(0x3e, base + 0x08);
 	ret = handshake(p);
 	if (ret)
 		goto fail;

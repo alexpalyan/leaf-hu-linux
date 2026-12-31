@@ -53,12 +53,61 @@ failed=0
     sample SCFSR          0xFFE48010 16
     sample SCFCR          0xFFE48018 16
     sample SCFDR          0xFFE4801C 16
+    sample SCSPTR         0xFFE48020 16
     sample SCLSR          0xFFE48024 16
     sample HSSRR          0xFFE48040 16
     sample SCDL           0xFFE48030 16
     sample SCCKS          0xFFE48034 16
     sample HSRTRGR        0xFFE48054 16
     sample HSTTRGR        0xFFE48058 16
+
+    # R8A7778: skip PMMR and +0x60/+0x64 (absent from pfc-r8a7778.c).
+    sample GPSR0          0xFFFC0004 32
+    sample GPSR1          0xFFFC0008 32
+    sample GPSR2          0xFFFC000C 32
+    sample GPSR3          0xFFFC0010 32
+    sample GPSR4          0xFFFC0014 32
+    sample IPSR0          0xFFFC0020 32
+    sample IPSR1          0xFFFC0024 32
+    sample IPSR2          0xFFFC0028 32
+    sample IPSR3          0xFFFC002C 32
+    sample IPSR4          0xFFFC0030 32
+    sample IPSR5          0xFFFC0034 32
+    sample IPSR6          0xFFFC0038 32
+    sample IPSR7          0xFFFC003C 32
+    sample IPSR8          0xFFFC0040 32
+    sample IPSR9          0xFFFC0044 32
+    sample IPSR10         0xFFFC0048 32
+    sample MOD_SEL        0xFFFC0050 32
+    sample MOD_SEL2       0xFFFC0054 32
+    sample PUPCTL0        0xFFFC0100 32
+    sample PUPCTL1        0xFFFC0104 32
+    sample PUPCTL2        0xFFFC0108 32
+    sample PUPCTL3        0xFFFC010C 32
+    sample PUPCTL4        0xFFFC0110 32
+    sample PUPCTL5        0xFFFC0114 32
+
+    # r8a7778.dtsi exposes GPIO0..4 only. Exclude interrupt clear ports.
+    sample GPIO0.IOINTSEL 0xFFC40000 32
+    sample GPIO0.INOUTSEL 0xFFC40004 32
+    sample GPIO0.OUTDT    0xFFC40008 32
+    sample GPIO0.INDT     0xFFC4000C 32
+    sample GPIO1.IOINTSEL 0xFFC41000 32
+    sample GPIO1.INOUTSEL 0xFFC41004 32
+    sample GPIO1.OUTDT    0xFFC41008 32
+    sample GPIO1.INDT     0xFFC4100C 32
+    sample GPIO2.IOINTSEL 0xFFC42000 32
+    sample GPIO2.INOUTSEL 0xFFC42004 32
+    sample GPIO2.OUTDT    0xFFC42008 32
+    sample GPIO2.INDT     0xFFC4200C 32
+    sample GPIO3.IOINTSEL 0xFFC43000 32
+    sample GPIO3.INOUTSEL 0xFFC43004 32
+    sample GPIO3.OUTDT    0xFFC43008 32
+    sample GPIO3.INDT     0xFFC4300C 32
+    sample GPIO4.IOINTSEL 0xFFC44000 32
+    sample GPIO4.INOUTSEL 0xFFC44004 32
+    sample GPIO4.OUTDT    0xFFC44008 32
+    sample GPIO4.INDT     0xFFC4400C 32
 
     # CAN: match the driver's halfword and byte accesses.
     sample CTLR           0xFFFD1840 16
