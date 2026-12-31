@@ -191,7 +191,6 @@ With HULINUX mounted, run these commands from the QY8 shell:
 sh /mnt/hulinux/bin/hwdiag          # read-only register snapshot and dmesg
 sh /mnt/hulinux/bin/canlisten       # 60 seconds, or Ctrl-C
 sh /mnt/hulinux/bin/canlisten 20    # custom duration in seconds
-sh /mnt/hulinux/bin/tcutp can0      # can0, can1, or both (default)
 ```
 
 Run `hwdiag` before opening either link and again after `canlisten`.
@@ -206,6 +205,10 @@ appends link statistics and `dmesg` even if both opens fail. It sends no
 application frames. The controller can acknowledge traffic, and opening
 can1 registers IDs with the sub-CPU. The commands restore the original link
 state and sync numbered logs under `/mnt/hulinux/logs/`.
+
+The diagnostic card image omits `tcutp` and `cansend` so it has no manual
+CAN transmit tool. Its `canlisten` dependencies (`candump` and `ip`) remain
+in `/bin` alongside `hwdiag`.
 
 Write distinct standard IDs to `/sys/module/qy8_can/parameters/rx_ids`
 (up to 32) or `/sys/module/qy8_scpu/parameters/rx_ids` (up to 60).

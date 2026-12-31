@@ -43,6 +43,10 @@
 #define ISR		0x861
 #define TX_IRQ		BIT(0)
 #define RX_IRQ		BIT(1)
+#define RX_ALT_IRQ	BIT(2)
+#define RX_EVENTS	(RX_IRQ | RX_ALT_IRQ)
+#define STOP_IRQS	(BIT(3) | BIT(5))
+#define EMPTY_LIMIT	4096
 
 static ushort rx_ids[32] = { 0x683, 0x6a8, 0x6ac, 0x747, 0x6d1 };
 static unsigned int nr_ids = 5;
@@ -66,6 +70,8 @@ struct qy8_can {
 	bool pending;
 	bool irq_disabled;
 	u32 irq04, irq08, irq20;
+	u32 irq04_empty;
+	unsigned int empty_run;
 	bool irq_dumped;
 };
 
@@ -171,14 +177,15 @@ static void qy8_receive(struct net_device *dev, unsigned int index, u8 status)
 	u16 id;
 	int i;
 
+	if (!(status & READY))
+		return;
+
 	if (status & MSGLOST) {
 		writeb(readb(ctl) & ~MSGLOST, ctl);
 		dev->stats.rx_over_errors++;
 		dev->stats.rx_dropped++;
 		dev->stats.rx_errors++;
 	}
-	if (!(status & READY))
-		return;
 
 	readw(mb + DLC);
 	len = can_cc_dlc2len(readw(mb + DLC) & 0xf);
@@ -201,26 +208,51 @@ static void qy8_receive(struct net_device *dev, unsigned int index, u8 status)
 		netif_rx(skb);
 }
 
-/* Called with the IRQ masked, before any controller reset. */
-static void qy8_irq_diag(struct net_device *dev, u8 isr)
+static void qy8_irq_diag(struct net_device *dev, u8 isr, bool fatal)
 {
 	struct qy8_can *priv = netdev_priv(dev);
 	void __iomem *base = priv->base;
+	const char *level = fatal ? KERN_ERR : KERN_INFO;
 
-	priv->irq04 += !!(isr & BIT(2));
+	priv->irq04 += !!(isr & RX_ALT_IRQ);
 	priv->irq08 += !!(isr & BIT(3));
 	priv->irq20 += !!(isr & BIT(5));
-	netdev_err(dev, "ISR=%02x IER=%02x totals 04=%u 08=%u 20=%u\n",
-		   isr, readb(base + IER), priv->irq04, priv->irq08, priv->irq20);
-	if (!priv->irq_dumped) {
-		priv->irq_dumped = true;
-		netdev_err(dev, "EIFR=%02x EIER=%02x ECSR=%02x TECR=%02x RECR=%02x\n",
-			   readb(base + EIFR), readb(base + EIER), readb(base + ECSR),
-			   readb(base + TECR), readb(base + RECR));
-		netdev_err(dev, "STR=%04x CTLR=%04x BCR=%04x%02x CLKR=%02x\n",
-			   readw(base + STR), readw(base + CTLR), readw(base + BCR),
-			   readb(base + BCR + 2), readb(base + CLKR));
+
+	if (priv->irq_dumped && !fatal)
+		return;
+	netdev_printk(level, dev, "ISR=%02x IER=%02x totals 04=%u 08=%u 20=%u empty04=%u\n",
+		      isr, readb(base + IER), priv->irq04, priv->irq08, priv->irq20,
+		      priv->irq04_empty);
+	if (priv->irq_dumped)
+		return;
+
+	priv->irq_dumped = true;
+	netdev_printk(level, dev, "EIFR=%02x EIER=%02x ECSR=%02x TECR=%02x RECR=%02x\n",
+		      readb(base + EIFR), readb(base + EIER), readb(base + ECSR),
+		      readb(base + TECR), readb(base + RECR));
+	netdev_printk(level, dev, "STR=%04x CTLR=%04x BCR=%04x%02x CLKR=%02x\n",
+		      readw(base + STR), readw(base + CTLR), readw(base + BCR),
+		      readb(base + BCR + 2), readb(base + CLKR));
+}
+
+/*
+ * At 500 kbit/s even a 47-bit frame including intermission takes 94 us.
+ * At one 0x04 per frame, 4096 empty IRQs need at least 385 ms without
+ * a single RX or TX completion. A stuck level reaches the same bound
+ * in ~205-410 ms at 50-100 us per IRQ, even with a slower MMIO path
+ * stretching that time further. Never expire the count on a timer:
+ * slow service can make a saturated CPU look like normal bus traffic.
+ */
+static bool qy8_rx_storm(struct qy8_can *priv, u8 isr, bool ready, bool tx_done)
+{
+	if ((isr & RX_ALT_IRQ) && !ready)
+		priv->irq04_empty++;
+	if (!(isr & RX_ALT_IRQ) || ready || tx_done) {
+		priv->empty_run = 0;
+		return false;
 	}
+
+	return ++priv->empty_run >= EMPTY_LIMIT;
 }
 
 static irqreturn_t qy8_irq(int irq, void *data)
@@ -228,6 +260,7 @@ static irqreturn_t qy8_irq(int irq, void *data)
 	struct net_device *dev = data;
 	struct qy8_can *priv = netdev_priv(dev);
 	void __iomem *base = priv->base;
+	bool ready = false, tx_done = false;
 	u8 isr;
 	u8 status[64];
 	int i;
@@ -238,28 +271,20 @@ static irqreturn_t qy8_irq(int irq, void *data)
 		return IRQ_HANDLED;
 	}
 	isr = readb(base + ISR);
-	/* No stock error acknowledgement is known. Prevent an IRQ storm
-	 * if a non-mailbox source stays asserted until the next reset.
-	 */
-	if (isr & 0x2c) {
-		priv->irq_disabled = true;
-		disable_irq_nosync(irq);
-		qy8_irq_diag(dev, isr);
-		netif_carrier_off(dev);
-		if (priv->pending)
-			dev->stats.tx_errors++;
-		netdev_err(dev, "unexpected ISR %#x, cycle the interface\n", isr);
-		spin_unlock(&priv->lock);
-		return IRQ_HANDLED;
-	}
-	if (!(isr & (RX_IRQ | TX_IRQ))) {
+	if (isr & STOP_IRQS)
+		goto disable;
+	if (!(isr & (RX_EVENTS | TX_IRQ))) {
+		priv->empty_run = 0;
 		spin_unlock(&priv->lock);
 		return IRQ_NONE;
 	}
 
 	/* Snapshot before servicing either direction. ISR is never written. */
-	for (i = 0; i < ARRAY_SIZE(status); i++)
+	for (i = 0; i < ARRAY_SIZE(status); i++) {
 		status[i] = readb(base + MCTL(i));
+		if (i < priv->count && (status[i] & READY))
+			ready = true;
+	}
 
 	if ((isr & TX_IRQ) && (status[TX] & READY) &&
 	    (readb(base + MCTL(TX)) & READY)) {
@@ -271,6 +296,7 @@ static irqreturn_t qy8_irq(int irq, void *data)
 		readb(base + 0x03f);
 		writeb(0, base + 0x03f);
 		writeb(0, base + MCTL(TX));
+		tx_done = true;
 		if (priv->pending) {
 			priv->pending = false;
 			dev->stats.tx_bytes += can_get_echo_skb(dev, 0, NULL);
@@ -279,13 +305,34 @@ static irqreturn_t qy8_irq(int irq, void *data)
 		}
 	}
 
+	if (qy8_rx_storm(priv, isr, ready, tx_done))
+		goto disable;
+	if (isr & RX_ALT_IRQ)
+		qy8_irq_diag(dev, isr, false);
 	spin_unlock(&priv->lock);
 
-	if (isr & RX_IRQ) {
+	/* CAN.dll dispatches both RX bits to the same registered mailboxes.
+	 * An empty scan requires no controller acknowledgement.
+	 */
+	if (isr & RX_EVENTS) {
 		for (i = 0; i < priv->count; i++)
 			qy8_receive(dev, i, status[i]);
 	}
+	return IRQ_HANDLED;
 
+disable:
+	priv->irq_disabled = true;
+	disable_irq_nosync(irq);
+	qy8_irq_diag(dev, isr, true);
+	netif_carrier_off(dev);
+	if (priv->pending)
+		dev->stats.tx_errors++;
+	if (isr & STOP_IRQS)
+		netdev_err(dev, "unexpected ISR %#x, cycle the interface\n", isr);
+	else
+		netdev_err(dev, "ISR %#x storm: %u consecutive empty IRQs, cycle the interface\n",
+			   isr, priv->empty_run);
+	spin_unlock(&priv->lock);
 	return IRQ_HANDLED;
 }
 
@@ -372,6 +419,10 @@ static int qy8_stop(struct net_device *dev)
 	enable_irq(dev->irq);
 	free_irq(dev->irq, dev);
 	priv->irq_disabled = false;
+	priv->empty_run = 0;
+	if (priv->irq04)
+		netdev_info(dev, "ISR totals 04=%u empty04=%u 08=%u 20=%u\n",
+			    priv->irq04, priv->irq04_empty, priv->irq08, priv->irq20);
 	netif_stop_queue(dev);
 	priv->pending = false;
 	priv->can.state = CAN_STATE_STOPPED;

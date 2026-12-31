@@ -567,7 +567,10 @@ static int scpu_open(struct net_device *dev)
 		WRITE_ONCE(p->starting, false);
 		return ret;
 	}
-	/* Stock HSCIF0 sequence. The divider's input clock is unknown. */
+	/*
+	 * serial_scif.dll at 0xefa488b4 releases both FIFO resets and
+	 * sets MCE after HSTTRGR, before enabling TX and RX.
+	 */
 	writew(0, base + 0x08);
 	writew(6, base + 0x18);
 	readw(base + 0x10);
@@ -580,6 +583,7 @@ static int scpu_open(struct net_device *dev)
 	writew(0x64, base + 0x50);
 	writew(0x40, base + 0x54);
 	writew(0, base + 0x58);
+	writew(0x08, base + 0x18); /* SCFCR: MCE, TFRST and RFRST clear */
 	writew(0x2e, base + 0x08);
 	writew(0x3e, base + 0x08);
 
